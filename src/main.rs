@@ -1,12 +1,11 @@
 mod cli;
-mod rejection;
+mod tail;
 use cli::Pool;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::io::{self, BufRead, IsTerminal, Write};
 
 type Word = [u8; 5];
-const SUGGESTION_LIMIT: usize = 20;
 const GREEN: u8 = 242;
 const PLACES: [u8; 5] = [81, 27, 9, 3, 1];
 
@@ -117,6 +116,20 @@ impl Dictionary {
             short[long.binary_search(&word).expect("short word in dictionary")] = true;
         }
         Self { words: long, short }
+    }
+
+    fn start_word(&self, word: &str) -> Result<usize, String> {
+        let lowercase = word.to_ascii_lowercase();
+        let word: Word = lowercase
+            .as_bytes()
+            .try_into()
+            .map_err(|_| "Start word must be five letters.".to_owned())?;
+        if !word.iter().all(u8::is_ascii_lowercase) {
+            return Err("Start word must be five letters.".into());
+        }
+        self.words
+            .binary_search(&word)
+            .map_err(|_| format!("Unknown start word '{lowercase}'."))
     }
 
     fn pattern(&self, guess: usize, answer: usize) -> u8 {
@@ -242,15 +255,6 @@ impl Search<'_> {
     }
 }
 
-fn suggest(d: &Dictionary, legal: &[usize], answers: &[usize], hard: bool) -> Vec<Suggestion> {
-    Search {
-        dictionary: d,
-        hard,
-        memo: Memo::new(),
-    }
-    .ranked(legal, answers, SUGGESTION_LIMIT)
-}
-
 struct Turn {
     row: String,
     pattern: u8,
@@ -280,6 +284,7 @@ fn show_suggestions(
     guesses: &[usize],
     answers: &[usize],
     turns_played: usize,
+    start: Option<usize>,
 ) {
     let pool = options.pool;
     let short: Vec<_> = answers.iter().copied().filter(|&w| d.short[w]).collect();
@@ -308,29 +313,28 @@ fn show_suggestions(
     } else {
         guesses
     };
-    if let Some(limit) = options.rejection {
-        let mut repair = rejection::Repair::new(d, options.hard, limit);
-        let result = repair.choose(guesses, targets, 6 - turns_played);
-        let word = std::str::from_utf8(&d.words[result.guess]).unwrap();
-        let marker = if d.short[result.guess] { "*" } else { " " };
-        println!(
-            "{marker}{word}  {} of {} beyond six turns  {:.3} mean guesses to solve",
-            result.score.missed,
-            targets.len(),
-            result.score.total as f64 / targets.len() as f64
-        );
-        return;
-    }
-
-    for row in suggest(d, guesses, targets, options.hard) {
-        let word = std::str::from_utf8(&d.words[row.guess]).unwrap();
-        let marker = if d.short[row.guess] { "*" } else { " " };
-        let mean = row.total as f64 / targets.len() as f64;
-        println!(
-            "{marker}{word}  {} patterns  {mean:.3} mean guesses to solve",
-            row.patterns
-        );
-    }
+    let mut search = tail::TailSearch::new(d, options.hard, options.tail);
+    let result = match start {
+        Some(guess) if turns_played == 0 => search.start(guesses, targets, guess),
+        _ => search.choose(guesses, targets),
+    };
+    let word = std::str::from_utf8(&d.words[result.guess]).unwrap();
+    let marker = if d.short[result.guess] { "*" } else { " " };
+    let total: usize = result
+        .counts
+        .iter()
+        .enumerate()
+        .map(|(i, count)| (i + 1) * count)
+        .sum();
+    let mean = total as f64 / targets.len() as f64 + turns_played as f64;
+    let distribution = result
+        .counts
+        .iter()
+        .enumerate()
+        .map(|(i, count)| format!("{}={count}", i + 1 + turns_played))
+        .collect::<Vec<_>>()
+        .join(" ");
+    println!("{marker}{word}  {mean:.3} mean total turns  {distribution}");
 }
 
 fn render_row(line: &str, word: Word, pattern: u8) -> String {
@@ -359,7 +363,12 @@ fn run() -> Result<(), String> {
     let d = Dictionary::load();
     let all: Vec<_> = (0..d.words.len()).collect();
     let mut history: Vec<Turn> = Vec::new();
-    let mut auto_suggest = false;
+    let mut start = options
+        .start
+        .as_deref()
+        .map(|word| d.start_word(word))
+        .transpose()?;
+    let mut auto_suggest = start.is_some();
     println!(
         "Dictionaries: {} short, {} long.",
         d.short.iter().filter(|&&short| short).count(),
@@ -371,7 +380,10 @@ fn run() -> Result<(), String> {
         mode_name(options.hard)
     );
     println!("Enter feedback (GREEN, .yellow, gray), or press Return to enable suggestions.");
-    println!("Commands: $short, $long, $mixed, $hard (toggle), $undo, $reset.");
+    println!("Commands: $short, $long, $mixed, $hard (toggle), $start WORD, $undo, $reset.");
+    if start.is_some() {
+        show_suggestions(&d, &options, &all, &all, 0, start);
+    }
 
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
@@ -422,10 +434,32 @@ fn run() -> Result<(), String> {
             }
             "$reset" => {
                 history.clear();
+                start = None;
                 println!("Board reset.");
             }
+            _ if input.split_whitespace().next() == Some("$start") => {
+                if !history.is_empty() {
+                    println!("Use $start on an empty board.");
+                    continue;
+                }
+                let mut words = input.split_whitespace().skip(1);
+                let Some(word) = words.next().filter(|_| words.next().is_none()) else {
+                    println!("Usage: $start WORD");
+                    continue;
+                };
+                match d.start_word(word) {
+                    Ok(guess) => start = Some(guess),
+                    Err(error) => {
+                        println!("{error}");
+                        continue;
+                    }
+                }
+                auto_suggest = true;
+            }
             _ if input.starts_with('$') => {
-                println!("Unknown command. Use $short, $long, $mixed, $hard, $undo, or $reset.");
+                println!(
+                    "Unknown command. Use $short, $long, $mixed, $hard, $start WORD, $undo, or $reset."
+                );
                 continue;
             }
             _ if finished => {
@@ -462,6 +496,7 @@ fn run() -> Result<(), String> {
                     .filter(|&w| hints.allows(d.words[w]))
                     .collect();
                 let short_count = answers.iter().filter(|&&w| d.short[w]).count();
+                start = None;
                 history.push(Turn {
                     row: render_row(&line, word, pattern),
                     pattern,
@@ -492,7 +527,7 @@ fn run() -> Result<(), String> {
             } else {
                 &all
             };
-            show_suggestions(&d, &options, guesses, answers, history.len());
+            show_suggestions(&d, &options, guesses, answers, history.len(), start);
         }
     }
     Ok(())
@@ -539,7 +574,12 @@ mod tests {
             short: vec![true; 5],
         };
         let ids = [0, 1, 2, 3, 4];
-        let rows = suggest(&d, &ids, &ids, true);
+        let mut search = Search {
+            dictionary: &d,
+            hard: true,
+            memo: Memo::new(),
+        };
+        let rows = search.ranked(&ids, &ids, ids.len());
         assert_eq!(rows.len(), 5);
         assert!(rows.iter().all(|row| row.total == 15 && row.patterns == 2));
     }

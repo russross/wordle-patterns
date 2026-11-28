@@ -1,7 +1,7 @@
 use std::num::NonZeroUsize;
 
 pub const HELP: &str = "\
-Usage: wordle-patterns [--dict DICTIONARY] [--hard | --no-hard] [--reject N]
+Usage: wordle-patterns [--dict DICTIONARY] [--hard | --no-hard] [--tail N] [--start WORD]
 
 Dictionary choices (--dict, --dictionary):
   mixed     Long-list guesses scored against short-list answers (default).
@@ -11,18 +11,21 @@ Dictionary choices (--dict, --dictionary):
   --hard is the default. --no-hard enables regular mode.
 
 Scoring:
-  Rank guesses by most distinct feedback buckets, then lowest mean turns.
-  --reject N          repair failing baseline branches with up to N guesses
-                      per board, ranked by six-turn misses then mean.
+  --tail N  Try up to N baseline-ranked guesses per board (default 12).
+            Minimize counts of the longest games first.
+            Use --tail 1 for the max-buckets baseline.
+  Baseline ranking uses most feedback buckets, then lowest mean turns.
+  --start WORD  Show the opening histogram for WORD without recording a guess.
   Scoring includes continuations beyond turn six.
 
 Play:
   Enter five letters with feedback: uppercase green, .lowercase yellow,
   lowercase gray (example: aR.isE). Press Return once to show suggestions now
-  and after each subsequent valid row. The selected dictionary shows up to 20 guesses
-  in baseline order. --reject shows its best guess.
+  and after each subsequent valid row. The solver shows its best guess
+  and the predicted distribution of total game lengths.
   History shows the short and long counts after each guess.
   Commands: $short, $long, $mixed, $hard (toggle), $undo, $reset.
+  Use $start WORD on an empty board. Recording feedback or using $reset clears it.
 Press Ctrl-D to exit. Use -h or --help to show this help.
 
 Examples:
@@ -49,13 +52,15 @@ impl Pool {
 pub struct Options {
     pub pool: Pool,
     pub hard: bool,
-    pub rejection: Option<NonZeroUsize>,
+    pub tail: NonZeroUsize,
+    pub start: Option<String>,
 }
 
 pub fn options(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
     let mut pool = None;
     let mut hard = true;
-    let mut rejection = None;
+    let mut tail = NonZeroUsize::new(12).unwrap();
+    let mut start = None;
     while let Some(arg) = args.next() {
         if matches!(arg.as_str(), "-h" | "--help") {
             return Ok(None);
@@ -85,12 +90,17 @@ pub fn options(mut args: impl Iterator<Item = String>) -> Result<Option<Options>
             });
             continue;
         }
-        if flag == "--reject" {
-            rejection = Some(
-                value()?
-                    .parse::<NonZeroUsize>()
-                    .map_err(|_| "--reject requires a positive guess limit")?,
-            );
+        if flag == "--tail" {
+            tail = value()?
+                .parse::<NonZeroUsize>()
+                .map_err(|_| "--tail requires a positive shortlist size")?;
+            continue;
+        }
+        if flag == "--start" {
+            if start.is_some() {
+                return Err("start word specified twice".into());
+            }
+            start = Some(value()?);
             continue;
         }
         return Err(format!("unexpected argument '{arg}'"));
@@ -98,6 +108,7 @@ pub fn options(mut args: impl Iterator<Item = String>) -> Result<Option<Options>
     Ok(Some(Options {
         pool: pool.unwrap_or(Pool::Mixed),
         hard,
-        rejection,
+        tail,
+        start,
     }))
 }

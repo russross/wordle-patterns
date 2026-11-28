@@ -65,8 +65,7 @@ export function colorMasks(prefix, answers) {
 }
 
 // IDs follow dictionary order, which also supplies the final alphabetical tiebreak.
-export function rankGuesses(guesses, answers, patternFor, narrowGuesses) {
-    if (!answers.length) return [];
+export function createRanker(patternFor, narrowGuesses) {
     const memo = new Map();
     const seen = new Float64Array(243);
     let sequence = 0;
@@ -126,18 +125,24 @@ export function rankGuesses(guesses, answers, patternFor, narrowGuesses) {
         return total;
     }
 
-    // Include the whole cutoff tie; exact continuation costs determine which
-    // guesses enter the top twenty. Alphabetical order breaks exact ties.
-    const ranked = guesses.map(id => ({id, patterns: count(id, answers)}));
-    ranked.sort((a, b) => b.patterns - a.patterns);
-    const cutoff = ranked[Math.min(20, ranked.length) - 1].patterns;
-    const rows = [];
-    for (const {id, patterns} of ranked) {
-        if (patterns < cutoff) break;
-        rows.push({id, patterns, mean: cost(id, guesses, answers) / answers.length});
-    }
-    rows.sort((a, b) => b.patterns - a.patterns || a.mean - b.mean || a.id - b.id);
-    return rows.slice(0, 20);
+    return (guesses, answers, limit) => {
+        if (!answers.length) return [];
+        // Rank the entire cutoff tie before choosing the requested shortlist.
+        const ranked = guesses.map(id => ({id, patterns: count(id, answers)}));
+        ranked.sort((a, b) => b.patterns - a.patterns);
+        const cutoff = ranked[Math.min(limit, ranked.length) - 1].patterns;
+        const rows = [];
+        for (const {id, patterns} of ranked) {
+            if (patterns < cutoff) break;
+            rows.push({id, patterns, mean: cost(id, guesses, answers) / answers.length});
+        }
+        rows.sort((a, b) => b.patterns - a.patterns || a.mean - b.mean || a.id - b.id);
+        return rows.slice(0, limit);
+    };
+}
+
+export function rankGuesses(guesses, answers, patternFor, narrowGuesses) {
+    return createRanker(patternFor, narrowGuesses)(guesses, answers, 20);
 }
 
 export function suggestions(guesses, answers, hard) {

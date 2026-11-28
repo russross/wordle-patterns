@@ -101,7 +101,7 @@ The eight Hard Mode runs produced 48 game instances beyond six turns, across 18 
 **Next experiment.** Rank a guess by how many answers its continuations solve within the remaining turn budget. Use mean guesses as the secondary score and allow the deadline objective to override the bucket heuristic. A forced sequential branch with `n` answers and `r` turns left can contribute at most `min(n, r)` timely solves. Test the deadline objective on both dictionaries and report six-turn solves alongside mean turns. A penalty based only on the number of greens would miss 22 of the 42 forced cases, and maximizing deadline performance can also address the _O_ER cases where better splits remain legal.
 
 Late-game traces
-~~~~~~~~~~~~~~~~
+----------------
 
 Each entry is `GUESS/feedback:remaining answers`, with 0 gray, 1 yellow, and 2 green. Identical paths and first forced positions are grouped across configurations. The forced turn is the next guess after entering that position.
 
@@ -159,7 +159,7 @@ Let `B` be the number of buckets, `n` the size of a bucket, `k` the number of gr
 The distribution lists exact turn counts starting at one. The forced column shows how many answer paths entered a forced sequential position of 3–16 answers, followed by how many of those paths exceeded six turns. The second sweep did not instrument this count.
 
 Short dictionary
-~~~~~~~~~~~~~~~~
+------------------
 
 | Rule | Opener | Mean turns | Within six | Turn distribution | Forced paths / late |
 | ---- | ------ | ---------: | ---------: | ----------------- | ------------------: |
@@ -181,7 +181,7 @@ Short dictionary
 
 
 Mixed dictionary
-~~~~~~~~~~~~~~~~
+------------------
 
 | Rule | Opener | Mean turns | Within six | Turn distribution | Forced paths / late |
 | ---- | ------ | ---------: | ---------: | ----------------- | ------------------: |
@@ -213,7 +213,7 @@ Capped penalties and one-position families
 This sweep used the same Hard Mode guess pools, 2,315 answers, and greedy tie rules as the previous sweep. For a bucket of size `n`, the capped rules subtract the named weight (half, full, or double) times `min(cap, max(0, n - 3))` from the pattern count. The cap is per bucket and applies to feedback with at least three green or yellow tiles. `any-cap-two-full` removes the color threshold. The family rules use the uncapped penalty only when all words in a bucket agree in four positions and differ in the fifth. `family-three-full` also requires three positive tiles. The distribution begins at turn one.
 
 Short dictionary
-~~~~~~~~~~~~~~~~
+------------------
 
 | Rule | Opener | Mean turns | Within six | Turn distribution |
 | ---- | ------ | ---------: | ---------: | ----------------- |
@@ -233,7 +233,7 @@ Short dictionary
 
 
 Mixed dictionary
-~~~~~~~~~~~~~~~~
+------------------
 
 | Rule | Opener | Mean turns | Within six | Turn distribution |
 | ---- | ------ | ---------: | ---------: | ----------------- |
@@ -253,7 +253,7 @@ Mixed dictionary
 
 
 Opener-only replay
-~~~~~~~~~~~~~~~~~~
+------------------
 
 Force the named first guess and use the original most-buckets + mean DP policy on all later boards. TRACE reproduces the baseline distributions exactly.
 
@@ -305,7 +305,7 @@ Requiring at least three members increased six-turn solves for the spread heuris
 Reject branches with late solves
 --------------------------------
 
-The Rust CLI accepts `--reject N`. It builds the full most-buckets + mean baseline tree at the current board, including solves after turn six. At each board with a baseline miss, it first repairs the original guess’s continuations and then tries the remaining guesses among the top N baseline-ranked candidates. N includes the original guess. Candidate continuations run the same repair, and the board with the fewest misses wins, then the one with the lowest total guesses across its answers. Exact score ties retain the earlier baseline-ranked guess. Boards whose baseline already solves every answer on time keep that policy, as do boards with no turns left. The deadline counts rows already played.
+The former Rust `--reject N` option built the full most-buckets + mean baseline tree at the current board, including solves after turn six. At each board with a baseline miss, it first repairs the original guess’s continuations and then tries the remaining guesses among the top N baseline-ranked candidates. N includes the original guess. Candidate continuations run the same repair, and the board with the fewest misses wins, then the one with the lowest total guesses across its answers. Exact score ties retain the earlier baseline-ranked guess. Boards whose baseline already solves every answer on time keep that policy, as do boards with no turns left. The deadline counts rows already played.
 
 All runs used Hard Mode and all 2,315 short-list answers. The distribution starts at one turn. The replay followed the selected guesses over the whole answer tree and checked observed misses and total guesses against predicted scores. Both N=1 runs reproduced the original baseline exactly.
 
@@ -320,7 +320,7 @@ The short-mode miss with N=10 was JOKER. The CLI replay played PARSE, TRIED, REV
 
 
 Rejection shortlist usage
-~~~~~~~~~~~~~~~~~~~~~~~~~
+-------------------------
 
 A temporary instrumented replay counted unique boards where the baseline had a miss and the solver tried repairs. The count includes boards explored for alternatives that the final policy never plays. A full shortlist may include a guess that creates only one bucket, which the repair skips.
 
@@ -370,3 +370,186 @@ Timings are wall-clock medians of three fresh processes on an Apple M4, using th
 |              12 |         3.381 |            0 |        11.678 |            0 |
 
 Mixed first reached zero misses at N=6, opening with SALET. Short first reached zero at N=12, opening with TRAIN. The N=12 predictions follow the same full-tree scoring used in earlier tests. The timing run did not separately replay each resulting game.
+
+
+Tail-first search on recorded boards
+-----------------------------------
+
+This first sweep used an answer-count cutoff. Each board with fewer than K solutions searched all legal guesses. The current CLI and worker use the legal-guess cutoff described below. At or above K, the search tries up to N guesses from the most-buckets + mean baseline ranking. Both paths minimize the histogram lexicographically from the longest game down. Memoization keys include the remaining answer and legal-guess sets and are fresh per request. Turns already played shift the displayed histogram without changing the ranking. Non-splitting guesses are discarded, and a proven optimum or strictly worse partial histogram can end a search branch early.
+
+Chrome 158 on an Apple M4 timed one fresh worker per board and config, from worker creation through result delivery. Dictionary fetches and opening calculations were outside the measured interval. The timer terminated jobs at 10 seconds. This is a selected stress sample, not a population latency estimate. All rows use Hard Mode. Eight histories cover 7 to 246 possible answers and one to three recorded guesses.
+
+Each cell in the next table gives the sample median in milliseconds, then the maximum completed time, then the number of timeouts out of eight. The median substitutes 10,000 ms for a timeout. The default browser baseline returns up to 20 suggestions, while the tail path returns one.
+
+| N | K | Short median / max / timeouts | Mixed median / max / timeouts |
+| -: | -: | ---------------------------: | ---------------------------: |
+| Baseline | — | 19 / 578 / 0 | 58 / 2,435 / 0 |
+| 1 | 1 | 11 / 155 / 0 | 26 / 834 / 0 |
+| 2 | 9 | 17 / 282 / 0 | 59 / 6,250 / 0 |
+| 4 | 5 | 18 / 274 / 0 | 54 / 2,099 / 0 |
+| 4 | 9 | 37 / 735 / 0 | 276 / 4,336 / 2 |
+| 4 | 13 | 103 / 6,145 / 1 | 896 / 1,296 / 3 |
+| 4 | 17 | 104 / 3,122 / 2 | 2,754 / 4,153 / 3 |
+| 8 | 9 | 97 / 1,134 / 0 | 584 / 4,520 / 2 |
+| 8 | 13 | 228 / 8,798 / 1 | 2,099 / 2,175 / 3 |
+| 16 | 13 | 460 / 7,151 / 2 | 4,623 / 5,230 / 3 |
+
+Selected board timings
+----------------------
+
+Times are milliseconds. Feedback digits use 0 for gray, 1 for yellow, and 2 for green.
+
+| History | Answers | Short N=4 K=9 | Mixed N=1 K=1 | Mixed N=4 K=5 | Mixed N=4 K=9 |
+| ------- | ------: | ------------: | ------------: | ------------: | ------------: |
+| TRACE/00000 | 246 | 410 | 701 | 2,099 | >10,000 |
+| SALET/00000 | 221 | 735 | 834 | 1,366 | >10,000 |
+| TRACE/01001 | 113 | 165 | 85 | 346 | 4,336 |
+| TRACE/10120 | 7 | 10 | 11 | 13 | 11 |
+| TRACE/01001 SILER/00022 | 32 | 56 | 22 | 57 | 442 |
+| TRACE/01001 SILER/00022 ROWER/02022 | 8 | 12 | 9 | 11 | 30 |
+| TRACE/00000 SOILY/02022 | 9 | 9 | 8 | 10 | 12 |
+| SALET/02001 | 29 | 18 | 29 | 51 | 110 |
+
+Follow-up mixed timings
+-----------------------
+
+The SLATE/10100 and SALET/11000 boards had 14 and 17 answers and 2,524 legal guesses each. They stress the exhaustive cutoff independently of broad opening branches.
+
+| Board | Answers | N | K | Milliseconds | Guess | Remaining-turn histogram |
+| ----- | ------: | -: | -: | -----------: | ----- | ------------------------ |
+| trace-gray | 246 | 2 | 5 | 1,083 | SHILY | 0, 70, 142, 32, 2 |
+| salet-gray | 221 | 2 | 5 | 897 | DRONY | 0, 65, 139, 14, 2, 1 |
+| trace-gray | 246 | 4 | 1 | 1,599 | MUILS | 0, 66, 150, 28, 2 |
+| salet-gray | 221 | 4 | 1 | 1,311 | DRONY | 0, 65, 137, 17, 1, 1 |
+| slate-14 | 14 | 4 | 1 | 20 | NASIS | 0, 13, 1 |
+| salet-17 | 17 | 4 | 1 | 24 | CRAGS | 0, 14, 3 |
+| trace-gray | 246 | 4 | 6 | 4,028 | MUILS | 0, 66, 150, 28, 2 |
+| salet-gray | 221 | 4 | 6 | 1,412 | DRONY | 0, 65, 137, 17, 1, 1 |
+| trace-gray | 246 | 4 | 7 | 4,923 | MUILS | 0, 66, 148, 31, 1 |
+| salet-gray | 221 | 4 | 7 | 4,582 | DRONY | 0, 65, 137, 17, 1, 1 |
+| trace-gray | 246 | 8 | 5 | 3,074 | MUILS | 0, 66, 148, 31, 1 |
+| salet-gray | 221 | 8 | 5 | 2,238 | CORNI | 0, 65, 132, 22, 2 |
+| slate-14 | 14 | 4 | 15 | >10,000 | — | — |
+| salet-17 | 17 | 4 | 15 | 48 | CRAGS | 0, 14, 3 |
+| slate-14 | 14 | 4 | 18 | >10,000 | — | — |
+| salet-17 | 17 | 4 | 18 | >10,000 | — | — |
+
+Search quality on the sampled boards
+------------------------------------
+
+Histograms below start at the next guess. TRACE/10120 leaves seven -ATCH answers and every tested exact strategy still requires up to seven more guesses. The recorded opening has already committed to that trap.
+
+| Dictionary | N | K | Better than N=1 K=1 | Equal | Timeouts |
+| ---------- | -: | -: | -----------------: | ----: | -------: |
+| short | 2 | 9 | 3 | 5 | 0 |
+| short | 4 | 5 | 6 | 2 | 0 |
+| short | 4 | 9 | 6 | 2 | 0 |
+| short | 4 | 13 | 5 | 2 | 1 |
+| short | 4 | 17 | 4 | 2 | 2 |
+| short | 8 | 9 | 6 | 2 | 0 |
+| short | 8 | 13 | 5 | 2 | 1 |
+| short | 16 | 13 | 4 | 2 | 2 |
+| mixed | 2 | 9 | 5 | 3 | 0 |
+| mixed | 4 | 5 | 7 | 1 | 0 |
+| mixed | 4 | 9 | 5 | 1 | 2 |
+| mixed | 4 | 13 | 4 | 1 | 3 |
+| mixed | 4 | 17 | 4 | 1 | 3 |
+| mixed | 8 | 9 | 5 | 1 | 2 |
+| mixed | 8 | 13 | 4 | 1 | 3 |
+| mixed | 16 | 13 | 4 | 1 | 3 |
+
+
+Legal-guess cutoff
+------------------
+
+These experiments used the former Rust legal-guess cutoff. The Chrome worker’s experimental path also supports a legal-guess cutoff. Hard Mode shrinks the legal list as hints accumulate. In regular mode the legal list is constant, so the guess-count cutoff either applies to the entire search or never applies.
+
+The table reports median and maximum completed milliseconds over ten boards per dictionary and setting, with timeouts at 10 seconds. The quality column counts improved tail scores against N=1 on the eight main histories only. Timings follow the same fresh-worker method.
+
+| Dictionary | N | G | Median ms | Max completed ms | Timeouts | Improved on 8 main boards |
+| ---------- | -: | -: | --------: | ---------------: | -------: | ------------------------: |
+| short | 2 | 64 | 12 | 203 | 0 | 4 |
+| short | 4 | 32 | 14 | 277 | 0 | 6 |
+| short | 4 | 64 | 14 | 295 | 0 | 6 |
+| short | 4 | 128 | 19 | 683 | 0 | 6 |
+| short | 4 | 256 | 783 | 3,227 | 2 | 4 |
+| mixed | 2 | 64 | 20 | 920 | 0 | 4 |
+| mixed | 4 | 32 | 35 | 1,570 | 0 | 7 |
+| mixed | 4 | 64 | 36 | 1,579 | 0 | 7 |
+| mixed | 4 | 128 | 42 | 1,578 | 0 | 7 |
+| mixed | 4 | 256 | 44 | 1,822 | 0 | 7 |
+
+| Mixed board | Answers | N | G | Milliseconds | Guess | Remaining-turn histogram |
+| ----------- | ------: | -: | -: | -----------: | ----- | ------------------------ |
+| trace-gray | 246 | 2 | 64 | 870 | SHILY | 0, 70, 142, 32, 2 |
+| salet-gray | 221 | 2 | 64 | 920 | DRONY | 0, 65, 139, 14, 2, 1 |
+| rower | 8 | 2 | 64 | 8 | HOMER | 1, 2, 3, 2 |
+| slate-14 | 14 | 2 | 64 | 15 | NASIS | 0, 13, 1 |
+| salet-17 | 17 | 2 | 64 | 17 | CRAGS | 0, 14, 3 |
+| trace-gray | 246 | 4 | 32 | 1,570 | MUILS | 0, 66, 150, 28, 2 |
+| salet-gray | 221 | 4 | 32 | 1,308 | DRONY | 0, 65, 137, 17, 1, 1 |
+| rower | 8 | 4 | 32 | 11 | MOKER | 0, 3, 4, 1 |
+| slate-14 | 14 | 4 | 32 | 19 | NASIS | 0, 13, 1 |
+| salet-17 | 17 | 4 | 32 | 23 | CRAGS | 0, 14, 3 |
+| trace-gray | 246 | 4 | 64 | 1,579 | MUILS | 0, 66, 150, 28, 2 |
+| salet-gray | 221 | 4 | 64 | 1,311 | DRONY | 0, 65, 137, 17, 1, 1 |
+| rower | 8 | 4 | 64 | 11 | MOKER | 0, 3, 4, 1 |
+| slate-14 | 14 | 4 | 64 | 19 | NASIS | 0, 13, 1 |
+| salet-17 | 17 | 4 | 64 | 23 | CRAGS | 0, 14, 3 |
+| trace-gray | 246 | 4 | 128 | 1,578 | MUILS | 0, 66, 150, 28, 2 |
+| salet-gray | 221 | 4 | 128 | 1,309 | DRONY | 0, 65, 137, 17, 1, 1 |
+| rower | 8 | 4 | 128 | 29 | MOKER | 0, 3, 4, 1 |
+| slate-14 | 14 | 4 | 128 | 19 | NASIS | 0, 13, 1 |
+| salet-17 | 17 | 4 | 128 | 23 | CRAGS | 0, 14, 3 |
+| trace-gray | 246 | 4 | 256 | 1,822 | MUILS | 0, 66, 148, 31, 1 |
+| salet-gray | 221 | 4 | 256 | 1,327 | DRONY | 0, 65, 137, 17, 1, 1 |
+| rower | 8 | 4 | 256 | 29 | MOKER | 0, 3, 4, 1 |
+| slate-14 | 14 | 4 | 256 | 19 | NASIS | 0, 13, 1 |
+| salet-17 | 17 | 4 | 256 | 24 | CRAGS | 0, 14, 3 |
+
+For the sampled Hard Mode boards, N=4 and G=128 is the best starting default from this sweep. It finished all 20 jobs, with maxima of 683 ms in short mode and 1,578 ms in mixed mode. Raising G from 64 to 128 improved two short-mode boards and one mixed-mode board. At G=256, two short-mode jobs hit the 10-second cutoff. N=2 and G=64 stayed below one second on all 20 boards and improved fewer tail scores.
+
+With 14 answers and 2,524 legal guesses after SLATE/10100, N=4 and G=128 took 19 ms. An answer-count cutoff of K=15 enabled exhaustive search on that same board and timed out. For the seven -ATCH answers after TRACE/10120, exhaustive search still yields a longest game of eight total turns. That limit is already set by the recorded feedback.
+
+
+Rust Hard Mode shootout
+-----------------------
+
+Each Rust release-build run replayed all 2,315 short-list answers through the selected policy, including games that went past six turns. Short mode used short-list guesses, and mixed used the long list. Tail used its defaults of N=4 and exhaustive search below 128 legal guesses. The harness checked each visited board against the solver’s prediction and both baseline histograms matched earlier runs.
+
+Timings are wall-clock seconds from one batch on an Apple M4, with up to four jobs active. Opening time covers selection of the first guess, and full run includes the opening and replay of the entire answer tree. Each run reused its memo across the tree. The baseline timed choosing its top guess, so its time does not include producing the CLI’s other suggestions. The whole batch took 6.251 seconds after the harness was compiled.
+
+| Dictionary | Policy | Opener | Opening s | Full run s | Mean turns | Within six | Max turns |
+| ---------- | ------ | ------ | --------: | ---------: | ---------: | ---------: | --------: |
+| short | Baseline | TRACE | 0.090 | 0.118 | 3.522246 | 2,310 | 8 |
+| short | Reject 12 | TRAIN | 1.780 | 1.785 | 3.546436 | 2,315 | 6 |
+| short | Tail | CRATE | 5.484 | 5.489 | 3.534341 | 2,312 | 7 |
+| mixed | Baseline | TRACE | 0.534 | 0.668 | 3.520950 | 2,309 | 8 |
+| mixed | Reject 12 | SALET | 6.052 | 6.070 | 3.513607 | 2,315 | 6 |
+| mixed | Tail | SALET | 2.356 | 2.374 | 3.515767 | 2,314 | 7 |
+
+| Turns | Short baseline | Short reject 12 | Short tail | Mixed baseline | Mixed reject 12 | Mixed tail |
+| ----: | -------------: | --------------: | ---------: | -------------: | --------------: | ---------: |
+| 1 | 1 | 1 | 1 | 1 | 0 | 0 |
+| 2 | 143 | 136 | 142 | 120 | 117 | 115 |
+| 3 | 1,044 | 1,018 | 1,007 | 1,085 | 1,077 | 1,045 |
+| 4 | 935 | 946 | 976 | 927 | 957 | 1,012 |
+| 5 | 163 | 185 | 165 | 152 | 143 | 133 |
+| 6 | 24 | 29 | 21 | 24 | 21 | 9 |
+| 7 | 4 | 0 | 3 | 5 | 0 | 1 |
+| 8 | 1 | 0 | 0 | 1 | 0 | 0 |
+
+Both rejection runs solved every answer within six. Short tail took seven on FOYER, VAUNT, and WATCH. Mixed tail took seven on MOUND. In mixed mode, rejection used 17 fewer guesses than baseline and five fewer than tail.
+
+
+Tail with N=12 and K=1
+~~~~~~~~~~~~~~~~~~~~~~
+
+This Rust replay used a 12-guess shortlist with exhaustive search disabled, equivalent to the current default `--tail 12`. Use `--tail 1` to replay the baseline. The older rejection and exhaustive Rust flags have been removed. The two Hard Mode runs shared the machine and used the same harness as the shootout. Each replay matched its predicted histogram.
+
+| Dictionary | Opener | Opening s | Full run s | Mean turns | Within six | Turn distribution |
+| ---------- | ------ | --------: | ---------: | ---------: | ---------: | ----------------- |
+| short | TRAIN | 3.517 | 3.521 | 3.569762 | 2,315 | 1, 136, 945, 1021, 200, 12 |
+| mixed | SALET | 8.378 | 8.396 | 3.529158 | 2,315 | 0, 116, 1023, 1017, 153, 6 |
+
+Both runs matched rejection at N=12 on six-turn coverage. Tail produced fewer six-turn games in both dictionaries, while rejection used fewer guesses overall.
