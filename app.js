@@ -181,7 +181,8 @@ function refresh() {
         job.terminate();
         worker = undefined;
     };
-    job.postMessage({words,short,survivors:survivors(),pool,hard});
+    const clues = history.map(({word, pattern}) => ({word, pattern}));
+    job.postMessage({words,short,survivors:survivors(),clues,pool,hard});
 }
 
 function updateBoard() {
@@ -228,7 +229,7 @@ async function load(name) {
 }
 try {
     const lists = await Promise.all([load('words.txt'), load('short.txt'),
-        fetch('opening.json').then(r => r.json()).catch(() => null)]);
+        fetch('opening.json').then(r => r.ok ? r.json() : null).catch(() => null)]);
     words = lists[0];
     short = new Set(lists[1]);
     // Only reuse the bundled opening when both dictionaries match its inputs.

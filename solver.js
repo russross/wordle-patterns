@@ -24,6 +24,31 @@ export function feedback(guess, answer) {
     return pattern;
 }
 
+export function hardHintFilter(guess, pattern) {
+    const greens = [];
+    const yellows = [];
+    for (const [i, place] of places.entries()) {
+        const tile = Math.floor(pattern / place) % 3;
+        if (tile === 2) greens.push([i, guess[i]]);
+        if (tile === 1) yellows.push(guess[i]);
+    }
+    return word => {
+        // Reserve greens before checking the remaining letter copies.
+        let used = 0;
+        for (const [i, letter] of greens) {
+            if (word[i] !== letter) return false;
+            used |= 1 << i;
+        }
+        for (const letter of yellows) {
+            let i = word.indexOf(letter);
+            while (i !== -1 && (used & (1 << i))) i = word.indexOf(letter, i + 1);
+            if (i === -1) return false;
+            used |= 1 << i;
+        }
+        return true;
+    };
+}
+
 export function colorMasks(prefix, answers) {
     const masks = new Array(prefix.length).fill(0);
     for (const answer of answers) {
@@ -40,7 +65,7 @@ export function colorMasks(prefix, answers) {
 }
 
 // IDs follow dictionary order, which also supplies the final alphabetical tiebreak.
-export function rankGuesses(guesses, answers, hard, patternFor) {
+export function rankGuesses(guesses, answers, patternFor, narrowGuesses) {
     if (!answers.length) return [];
     const memo = new Map();
     const seen = new Float64Array(243);
@@ -71,7 +96,7 @@ export function rankGuesses(guesses, answers, hard, patternFor) {
             if (group.length === 1) {
                 total++;
             } else {
-                const next = hard ? legal.filter(w => patternFor(guess, w) === pattern) : legal;
+                const next = narrowGuesses ? narrowGuesses(legal, guess, pattern) : legal;
                 total += best(next, group);
             }
         }
@@ -82,7 +107,7 @@ export function rankGuesses(guesses, answers, hard, patternFor) {
         // Every remaining answer is a legal guess. A perfect split with a direct
         // hit attains the lower bound for all strategies restricted to that split.
         if (targets.some(w => count(w, targets) === targets.length)) return 2 * targets.length - 1;
-        const key = targets.join(',') + (hard ? '/' + legal.join(',') : '');
+        const key = targets.join(',') + (narrowGuesses ? '/' + legal.join(',') : '');
         if (memo.has(key)) return memo.get(key);
         let maximum = 0;
         const tied = [];
@@ -117,8 +142,12 @@ export function rankGuesses(guesses, answers, hard, patternFor) {
 
 export function suggestions(guesses, answers, hard) {
     const ids = new Map(guesses.map((word, index) => [word, index]));
-    const rows = rankGuesses([...ids.values()], answers.map(word => ids.get(word)), hard,
-        (guess, answer) => feedback(guesses[guess], guesses[answer]));
+    const rows = rankGuesses([...ids.values()], answers.map(word => ids.get(word)),
+        (guess, answer) => feedback(guesses[guess], guesses[answer]),
+        hard ? (legal, guess, pattern) => {
+            const allows = hardHintFilter(guesses[guess], pattern);
+            return legal.filter(id => allows(guesses[id]));
+        } : null);
     return rows.map(({id, patterns, mean}) => ({word: guesses[id], patterns, mean}));
 }
 

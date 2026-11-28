@@ -1,4 +1,5 @@
 mod cli;
+mod rejection;
 use cli::Pool;
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -7,6 +8,46 @@ use std::io::{self, BufRead, IsTerminal, Write};
 type Word = [u8; 5];
 const SUGGESTION_LIMIT: usize = 20;
 const GREEN: u8 = 242;
+const PLACES: [u8; 5] = [81, 27, 9, 3, 1];
+
+struct Hints {
+    greens: [u8; 5],
+    yellows: Vec<u8>,
+}
+
+impl Hints {
+    fn new(guess: Word, pattern: u8) -> Self {
+        let mut greens = [0; 5];
+        let mut yellows = Vec::new();
+        for (i, place) in PLACES.into_iter().enumerate() {
+            match pattern / place % 3 {
+                2 => greens[i] = guess[i],
+                1 => yellows.push(guess[i]),
+                _ => {}
+            }
+        }
+        Self { greens, yellows }
+    }
+
+    fn allows(&self, mut word: Word) -> bool {
+        // Reserve the required greens before checking the remaining letter copies.
+        for (letter, green) in word.iter_mut().zip(self.greens) {
+            if green != 0 {
+                if *letter != green {
+                    return false;
+                }
+                *letter = 0;
+            }
+        }
+        for yellow in &self.yellows {
+            let Some(i) = word.iter().position(|letter| letter == yellow) else {
+                return false;
+            };
+            word[i] = 0;
+        }
+        true
+    }
+}
 
 fn feedback(guess: Word, mut answer: Word) -> u8 {
     let mut tiles = [0; 5];
@@ -89,79 +130,85 @@ impl Dictionary {
         }
         seen.into_iter().filter(|&present| present).count()
     }
-
-    fn maximum_patterns(&self, legal: &[usize], answers: &[usize]) -> (usize, Vec<usize>) {
-        let mut best = 0;
-        let mut guesses = Vec::new();
-        for &guess in legal {
-            let count = self.pattern_count(guess, answers);
-            if count > best {
-                best = count;
-                guesses.clear();
-            }
-            if count == best {
-                guesses.push(guess);
-            }
-        }
-        (best, guesses)
-    }
 }
 
 // Histories with the same candidate answers may still permit different probes.
 type Memo = HashMap<(Vec<usize>, Vec<usize>), usize>;
 
-fn branch_cost(
-    d: &Dictionary,
-    legal: &[usize],
-    answers: &[usize],
-    guess: usize,
-    memo: &mut Memo,
-) -> usize {
-    // Every answer incurs the current guess. Only unsolved branches add future guesses.
-    let mut cost = answers.len();
-    let mut groups = HashMap::<u8, Vec<usize>>::new();
-    for &a in answers {
-        let p = d.pattern(guess, a);
-        if p != GREEN {
-            groups.entry(p).or_default().push(a);
-        }
-    }
-    for (p, group) in groups {
-        if group.len() == 1 {
-            cost += 1;
-            continue;
-        }
-        // Legal probes also depend on the full history, even for identical answer sets.
-        let next: Vec<_> = legal
-            .iter()
-            .copied()
-            .filter(|&w| d.pattern(guess, w) == p)
-            .collect();
-        cost += best_cost(d, next, group, memo);
-    }
-    cost
+struct Search<'a> {
+    dictionary: &'a Dictionary,
+    hard: bool,
+    memo: Memo,
 }
 
-fn best_cost(d: &Dictionary, legal: Vec<usize>, answers: Vec<usize>, memo: &mut Memo) -> usize {
-    let key = (legal, answers);
-    if let Some(&cost) = memo.get(&key) {
-        return cost;
+impl Search<'_> {
+    fn branch_cost(&mut self, legal: &[usize], answers: &[usize], guess: usize) -> usize {
+        let d = self.dictionary;
+        // Every answer incurs the current guess. Only unsolved branches add future guesses.
+        let mut cost = answers.len();
+        let mut groups = HashMap::<u8, Vec<usize>>::new();
+        for &answer in answers {
+            let pattern = d.pattern(guess, answer);
+            if pattern != GREEN {
+                groups.entry(pattern).or_default().push(answer);
+            }
+        }
+
+        for (pattern, group) in groups {
+            let continuation = if group.len() == 1 {
+                1
+            } else {
+                // The branch answers match the full pattern. Its probes only need the hints.
+                let next = if self.hard {
+                    let hints = Hints::new(d.words[guess], pattern);
+                    legal
+                        .iter()
+                        .copied()
+                        .filter(|&w| hints.allows(d.words[w]))
+                        .collect()
+                } else {
+                    legal.to_vec()
+                };
+                self.best_cost(next, group)
+            };
+            cost += continuation;
+        }
+        cost
     }
-    let (legal, answers) = &key;
-    let (patterns, guesses) = d.maximum_patterns(legal, answers);
-    // A perfect split costs one final guess per answer except a direct hit.
-    let best = if patterns == answers.len() {
-        let hits = guesses.iter().any(|g| answers.binary_search(g).is_ok());
-        2 * answers.len() - usize::from(hits)
-    } else {
-        guesses
-            .into_iter()
-            .map(|g| branch_cost(d, legal, answers, g, memo))
-            .min()
-            .unwrap()
-    };
-    memo.insert(key, best);
-    best
+
+    fn best_cost(&mut self, legal: Vec<usize>, answers: Vec<usize>) -> usize {
+        let key = (legal, answers);
+        if let Some(&cost) = self.memo.get(&key) {
+            return cost;
+        }
+        let (legal, answers) = &key;
+        let mut maximum = 0;
+        let mut guesses = Vec::new();
+        for &guess in legal {
+            let patterns = self.dictionary.pattern_count(guess, answers);
+            if patterns > maximum {
+                maximum = patterns;
+                guesses.clear();
+            }
+            if patterns == maximum {
+                guesses.push(guess);
+            }
+        }
+
+        // A perfect split needs one more turn per answer except a direct hit.
+        let best = if maximum == answers.len() {
+            let hit = guesses.iter().any(|g| answers.binary_search(g).is_ok());
+            2 * answers.len() - usize::from(hit)
+        } else {
+            guesses
+                .into_iter()
+                .map(|guess| self.branch_cost(legal, answers, guess))
+                .min()
+                .unwrap()
+        };
+        self.memo.insert(key, best);
+        best
+    }
 }
 
 struct Suggestion {
@@ -170,161 +217,282 @@ struct Suggestion {
     total: usize,
 }
 
-fn suggest(d: &Dictionary, legal: &[usize], answers: &[usize]) -> Vec<Suggestion> {
-    let mut candidates: Vec<_> = legal
-        .iter()
-        .map(|&guess| (d.pattern_count(guess, answers), guess))
-        .collect();
-    candidates.sort_unstable_by_key(|&(patterns, _)| Reverse(patterns));
+impl Search<'_> {
+    fn ranked(&mut self, legal: &[usize], answers: &[usize], limit: usize) -> Vec<Suggestion> {
+        let mut candidates: Vec<_> = legal
+            .iter()
+            .map(|&guess| (guess, self.dictionary.pattern_count(guess, answers)))
+            .collect();
+        candidates.sort_unstable_by_key(|&(_, patterns)| Reverse(patterns));
 
-    // Score the whole boundary tie before choosing the last displayed word.
-    let cutoff = candidates
-        .get(SUGGESTION_LIMIT - 1)
-        .map_or(0, |entry| entry.0);
-    let mut memo = Memo::new();
-    let mut rows: Vec<_> = candidates
-        .into_iter()
-        .take_while(|&(patterns, _)| patterns >= cutoff)
-        .map(|(patterns, guess)| Suggestion {
-            guess,
-            patterns,
-            total: branch_cost(d, legal, answers, guess, &mut memo),
-        })
-        .collect();
-    rows.sort_by_key(|r| (Reverse(r.patterns), r.total, r.guess));
-    rows.truncate(SUGGESTION_LIMIT);
-    rows
+        // Score the whole boundary tie before choosing the last displayed word.
+        let cutoff = candidates.get(limit - 1).map_or(0, |entry| entry.1);
+        let mut rows: Vec<_> = candidates
+            .into_iter()
+            .take_while(|&(_, patterns)| patterns >= cutoff)
+            .map(|(guess, patterns)| Suggestion {
+                guess,
+                patterns,
+                total: self.branch_cost(legal, answers, guess),
+            })
+            .collect();
+        rows.sort_by_key(|row| (Reverse(row.patterns), row.total, row.guess));
+        rows.truncate(limit);
+        rows
+    }
 }
 
-struct Report {
-    pool: Pool,
-    answers: usize,
-    fallback: bool,
-    rows: Vec<Suggestion>,
+fn suggest(d: &Dictionary, legal: &[usize], answers: &[usize], hard: bool) -> Vec<Suggestion> {
+    Search {
+        dictionary: d,
+        hard,
+        memo: Memo::new(),
+    }
+    .ranked(legal, answers, SUGGESTION_LIMIT)
+}
+
+struct Turn {
+    row: String,
+    pattern: u8,
+    answers: Vec<usize>,
+    hard_guesses: Vec<usize>,
+    short_count: usize,
+}
+
+fn show_history(history: &[Turn]) {
+    if !history.is_empty() {
+        println!("Turn  Guess        Short   Long");
+    }
+    for (index, turn) in history.iter().enumerate() {
+        println!(
+            "{:>4}  {}  {:>5}  {:>5}",
+            index + 1,
+            turn.row,
+            turn.short_count,
+            turn.answers.len()
+        );
+    }
+}
+
+fn show_suggestions(
+    d: &Dictionary,
+    options: &cli::Options,
+    guesses: &[usize],
+    answers: &[usize],
+    turns_played: usize,
+) {
+    let pool = options.pool;
+    let short: Vec<_> = answers.iter().copied().filter(|&w| d.short[w]).collect();
+    let targets = match pool {
+        Pool::Long => answers,
+        Pool::Mixed if short.is_empty() => answers,
+        _ => &short,
+    };
+    println!("{} ({} answers)", pool.name(), targets.len());
+    if targets.is_empty() {
+        println!("No short-list answers remain.");
+        return;
+    }
+    if pool == Pool::Mixed && short.is_empty() {
+        println!("Shortlist exhausted. Scoring long-list survivors.");
+    }
+
+    let short_guesses;
+    let guesses = if pool == Pool::Short {
+        short_guesses = guesses
+            .iter()
+            .copied()
+            .filter(|&w| d.short[w])
+            .collect::<Vec<_>>();
+        &short_guesses
+    } else {
+        guesses
+    };
+    if let Some(limit) = options.rejection {
+        let mut repair = rejection::Repair::new(d, options.hard, limit);
+        let result = repair.choose(guesses, targets, 6 - turns_played);
+        let word = std::str::from_utf8(&d.words[result.guess]).unwrap();
+        let marker = if d.short[result.guess] { "*" } else { " " };
+        println!(
+            "{marker}{word}  {} of {} beyond six turns  {:.3} mean guesses to solve",
+            result.score.missed,
+            targets.len(),
+            result.score.total as f64 / targets.len() as f64
+        );
+        return;
+    }
+
+    for row in suggest(d, guesses, targets, options.hard) {
+        let word = std::str::from_utf8(&d.words[row.guess]).unwrap();
+        let marker = if d.short[row.guess] { "*" } else { " " };
+        let mean = row.total as f64 / targets.len() as f64;
+        println!(
+            "{marker}{word}  {} patterns  {mean:.3} mean guesses to solve",
+            row.patterns
+        );
+    }
+}
+
+fn render_row(line: &str, word: Word, pattern: u8) -> String {
+    if !io::stdout().is_terminal() {
+        return format!("{:<10}", line.trim_end());
+    }
+    let mut colored = String::new();
+    for (letter, place) in word.into_iter().zip(PLACES) {
+        let color = ["90", "33", "32"][(pattern / place % 3) as usize];
+        colored.push_str(&format!("\x1b[{color}m{}\x1b[0m", char::from(letter)));
+    }
+    format!("{colored}     ")
+}
+
+fn mode_name(hard: bool) -> &'static str {
+    if hard { "hard" } else { "regular" }
 }
 
 fn run() -> Result<(), String> {
-    let Some(options) = cli::options(std::env::args().skip(1))
+    let Some(mut options) = cli::options(std::env::args().skip(1))
         .map_err(|e| format!("{e}. Use --help for usage."))?
     else {
         println!("{}", cli::HELP);
         return Ok(());
     };
     let d = Dictionary::load();
-    let mut legal: Vec<_> = (0..d.words.len()).collect();
-    let mut history = Vec::new();
-    let mut reports = Vec::new();
+    let all: Vec<_> = (0..d.words.len()).collect();
+    let mut history: Vec<Turn> = Vec::new();
     let mut auto_suggest = false;
     println!(
-        "Enter a row (GREEN, .yellow, gray), or press Return to start automatic suggestions. * = shortlist."
+        "Dictionaries: {} short, {} long.",
+        d.short.iter().filter(|&&short| short).count(),
+        all.len()
     );
+    println!(
+        "Mode: {}, {}.",
+        options.pool.name(),
+        mode_name(options.hard)
+    );
+    println!("Enter feedback (GREEN, .yellow, gray), or press Return to enable suggestions.");
+    println!("Commands: $short, $long, $mixed, $hard (toggle), $undo, $reset.");
+
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
     loop {
-        print!("guess {}> ", history.len() + 1);
+        let solved = history.last().is_some_and(|turn| turn.pattern == GREEN);
+        let finished = solved || history.len() == 6;
+        if finished {
+            print!("finished> ");
+        } else {
+            print!("guess {}> ", history.len() + 1);
+        }
         io::stdout().flush().map_err(|e| e.to_string())?;
         let Some(line) = lines.next() else { break };
         let line = line.map_err(|e| e.to_string())?;
-        if !line.trim().is_empty() {
-            let Some((word, p)) = parse(&line) else {
-                println!("Invalid row. Example: aR.isE");
-                continue;
-            };
-            let Ok(g) = d.words.binary_search(&word) else {
-                println!("Unknown word.");
-                continue;
-            };
-            if options.pools == [Pool::Short] && !d.short[g] {
-                println!("Guess is outside the short dictionary.");
-                continue;
-            }
-            if legal.binary_search(&g).is_err() {
-                println!("Guess conflicts with earlier feedback.");
-                continue;
-            }
-            let next: Vec<_> = legal
-                .iter()
-                .copied()
-                .filter(|&w| d.pattern(g, w) == p)
-                .collect();
-            if next.is_empty() {
-                println!("Feedback leaves no possible word. Re-enter this row.");
-                continue;
-            }
-            legal = next;
-            let rendered = if io::stdout().is_terminal() {
-                let mut colored = String::new();
-                for (letter, place) in word.iter().zip([81, 27, 9, 3, 1]) {
-                    let color = ["90", "33", "32"][(p / place % 3) as usize];
-                    colored.push_str(&format!("\x1b[{color}m{}\x1b[0m", char::from(*letter)));
+        let input = line.trim();
+        match input {
+            "" => auto_suggest = true,
+            "$short" | "$long" | "$mixed" => {
+                let pool = match input {
+                    "$short" => Pool::Short,
+                    "$long" => Pool::Long,
+                    _ => Pool::Mixed,
+                };
+                if options.pool == pool {
+                    continue;
                 }
-                format!("{colored}     ")
-            } else {
-                format!("{:<10}", line.trim_end())
-            };
-            let short_count = legal.iter().filter(|&&w| d.short[w]).count();
-            history.push((rendered, short_count, legal.len()));
-            println!("Turn  Guess        Short   Long");
-            for (index, (guess, short, long)) in history.iter().enumerate() {
-                println!("{:>4}  {guess}  {short:>5}  {long:>5}", index + 1);
-            }
-            if p == GREEN {
-                println!("Solved in {}.", history.len());
-                break;
-            }
-            if history.len() == 6 {
-                println!("Six turns used.");
-                break;
-            }
-            if !auto_suggest {
-                continue;
-            }
-            reports.clear();
-        } else {
-            auto_suggest = true;
-        }
-        // Filter once per board so every comparison uses the same observations.
-        if reports.is_empty() {
-            let short: Vec<_> = legal.iter().copied().filter(|&w| d.short[w]).collect();
-            for &pool in options.pools {
-                let guesses = if pool == Pool::Short { &short } else { &legal };
-                let fallback = pool == Pool::Mixed && short.is_empty();
-                let answers = if pool == Pool::Long || fallback {
-                    &legal
-                } else {
-                    &short
-                };
-                let rows = if answers.is_empty() {
-                    Vec::new()
-                } else {
-                    suggest(&d, guesses, answers)
-                };
-                reports.push(Report {
-                    pool,
-                    answers: answers.len(),
-                    fallback,
-                    rows,
-                });
-            }
-        }
-        for report in &reports {
-            println!("{} ({} answers)", report.pool.name(), report.answers);
-            if report.answers == 0 {
-                println!("No short-list answers remain.");
-                continue;
-            }
-            if report.fallback {
-                println!("Shortlist exhausted. Scoring long-list survivors.")
-            }
-            for r in &report.rows {
+                options.pool = pool;
                 println!(
-                    "{}{}  {} patterns  {:.3} mean guesses to solve",
-                    if d.short[r.guess] { "*" } else { " " },
-                    std::str::from_utf8(&d.words[r.guess]).unwrap(),
-                    r.patterns,
-                    r.total as f64 / report.answers as f64
+                    "Mode: {}, {}.",
+                    options.pool.name(),
+                    mode_name(options.hard)
                 );
             }
+            "$hard" => {
+                options.hard = !options.hard;
+                println!(
+                    "Mode: {}, {}.",
+                    options.pool.name(),
+                    mode_name(options.hard)
+                );
+            }
+            "$undo" => {
+                if history.pop().is_none() {
+                    println!("No guess to undo.");
+                    continue;
+                }
+                show_history(&history);
+            }
+            "$reset" => {
+                history.clear();
+                println!("Board reset.");
+            }
+            _ if input.starts_with('$') => {
+                println!("Unknown command. Use $short, $long, $mixed, $hard, $undo, or $reset.");
+                continue;
+            }
+            _ if finished => {
+                println!("Use $undo or $reset to continue.");
+                continue;
+            }
+            _ => {
+                let Some((word, pattern)) = parse(&line) else {
+                    println!("Invalid row. Example: aR.isE");
+                    continue;
+                };
+                if d.words.binary_search(&word).is_err() {
+                    println!("Unknown word.");
+                    continue;
+                }
+                // A recorded probe may be outside the suggestion pool. Its feedback
+                // still has to leave a possible answer in the long dictionary.
+                let prior = history.last();
+                let answers: Vec<_> = prior
+                    .map_or(&all, |turn| &turn.answers)
+                    .iter()
+                    .copied()
+                    .filter(|&w| feedback(word, d.words[w]) == pattern)
+                    .collect();
+                if answers.is_empty() {
+                    println!("Feedback leaves no possible word. Re-enter this row.");
+                    continue;
+                }
+                let hints = Hints::new(word, pattern);
+                let hard_guesses = prior
+                    .map_or(&all, |turn| &turn.hard_guesses)
+                    .iter()
+                    .copied()
+                    .filter(|&w| hints.allows(d.words[w]))
+                    .collect();
+                let short_count = answers.iter().filter(|&&w| d.short[w]).count();
+                history.push(Turn {
+                    row: render_row(&line, word, pattern),
+                    pattern,
+                    answers,
+                    hard_guesses,
+                    short_count,
+                });
+                show_history(&history);
+                if pattern == GREEN {
+                    println!("Solved in {}.", history.len());
+                    continue;
+                }
+                if history.len() == 6 {
+                    println!("Six turns used.");
+                    continue;
+                }
+            }
+        }
+
+        // Undo restores both snapshots. Regular mode always uses the original guess list.
+        if auto_suggest
+            && history.len() < 6
+            && history.last().is_none_or(|turn| turn.pattern != GREEN)
+        {
+            let answers = history.last().map_or(&all, |turn| &turn.answers);
+            let guesses = if options.hard {
+                history.last().map_or(&all, |turn| &turn.hard_guesses)
+            } else {
+                &all
+            };
+            show_suggestions(&d, &options, guesses, answers, history.len());
         }
     }
     Ok(())
@@ -353,6 +521,17 @@ mod tests {
     }
 
     #[test]
+    fn hard_hints_allow_gray_letters_and_previously_yellow_slots() {
+        let hints = Hints::new(*b"slate", feedback(*b"slate", *b"crane"));
+        assert!(hints.allows(*b"scale"));
+        assert!(!hints.allows(*b"steel"));
+
+        let hints = Hints::new(*b"eerie", feedback(*b"eerie", *b"serve"));
+        assert!(hints.allows(*b"eerie"));
+        assert!(!hints.allows(*b"carve"));
+    }
+
+    #[test]
     fn restricted_dp_totals_guesses_across_all_answers() {
         // Every legal guess can peel only its own answer from this family.
         let d = Dictionary {
@@ -360,8 +539,8 @@ mod tests {
             short: vec![true; 5],
         };
         let ids = [0, 1, 2, 3, 4];
-        let rows = suggest(&d, &ids, &ids);
+        let rows = suggest(&d, &ids, &ids, true);
         assert_eq!(rows.len(), 5);
-        assert!(rows.iter().all(|r| r.total == 15 && r.patterns == 2));
+        assert!(rows.iter().all(|row| row.total == 15 && row.patterns == 2));
     }
 }

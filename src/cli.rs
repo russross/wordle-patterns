@@ -1,26 +1,32 @@
+use std::num::NonZeroUsize;
+
 pub const HELP: &str = "\
-Usage: wordle-patterns [--dict DICTIONARY]
+Usage: wordle-patterns [--dict DICTIONARY] [--hard | --no-hard] [--reject N]
 
 Dictionary choices (--dict, --dictionary):
   mixed     Long-list guesses scored against short-list answers (default).
             If feedback exhausts the shortlist, score the surviving long list.
   short     Short-list guesses and answers only.
   long      Long-list guesses and answers. A * still marks short-list words.
-  all       Report short, long, and mixed for the same feedback history.
+  --hard is the default. --no-hard enables regular mode.
 
-Scoring uses dp-mean: among maximum-pattern guesses, choose the one with
-the fewest expected guesses to solve, including continuations beyond turn six.
+Scoring:
+  Rank guesses by most distinct feedback buckets, then lowest mean turns.
+  --reject N          repair failing baseline branches with up to N guesses
+                      per board, ranked by six-turn misses then mean.
+  Scoring includes continuations beyond turn six.
 
 Play:
   Enter five letters with feedback: uppercase green, .lowercase yellow,
   lowercase gray (example: aR.isE). Press Return once to show suggestions now
-  and after each subsequent valid row. Each dictionary shows up to 20 guesses
-  ranked by pattern count and then by mean guesses to solve.
+  and after each subsequent valid row. The selected dictionary shows up to 20 guesses
+  in baseline order. --reject shows its best guess.
   History shows the short and long counts after each guess.
-  Press Ctrl-D to exit. Use -h or --help to show this help.
+  Commands: $short, $long, $mixed, $hard (toggle), $undo, $reset.
+Press Ctrl-D to exit. Use -h or --help to show this help.
 
 Examples:
-  wordle-patterns --dict all
+  wordle-patterns --dict short
   wordle-patterns --dict long";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,14 +47,22 @@ impl Pool {
 }
 
 pub struct Options {
-    pub pools: &'static [Pool],
+    pub pool: Pool,
+    pub hard: bool,
+    pub rejection: Option<NonZeroUsize>,
 }
 
 pub fn options(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
-    let mut pools: Option<&[Pool]> = None;
+    let mut pool = None;
+    let mut hard = true;
+    let mut rejection = None;
     while let Some(arg) = args.next() {
         if matches!(arg.as_str(), "-h" | "--help") {
             return Ok(None);
+        }
+        if matches!(arg.as_str(), "--hard" | "--no-hard") {
+            hard = arg == "--hard";
+            continue;
         }
         let (flag, inline) = arg
             .split_once('=')
@@ -60,21 +74,30 @@ pub fn options(mut args: impl Iterator<Item = String>) -> Result<Option<Options>
                 .ok_or_else(|| format!("{flag} requires a value"))
         };
         if matches!(flag, "--dict" | "--dictionary") {
-            if pools.is_some() {
+            if pool.is_some() {
                 return Err("dictionary specified twice".into());
             }
-            pools = Some(match value()?.as_str() {
-                "short" => &[Pool::Short],
-                "long" => &[Pool::Long],
-                "mixed" => &[Pool::Mixed],
-                "all" => &[Pool::Short, Pool::Long, Pool::Mixed],
+            pool = Some(match value()?.as_str() {
+                "short" => Pool::Short,
+                "long" => Pool::Long,
+                "mixed" => Pool::Mixed,
                 s => return Err(format!("unknown dictionary '{s}'")),
             });
+            continue;
+        }
+        if flag == "--reject" {
+            rejection = Some(
+                value()?
+                    .parse::<NonZeroUsize>()
+                    .map_err(|_| "--reject requires a positive guess limit")?,
+            );
             continue;
         }
         return Err(format!("unexpected argument '{arg}'"));
     }
     Ok(Some(Options {
-        pools: pools.unwrap_or(&[Pool::Mixed]),
+        pool: pool.unwrap_or(Pool::Mixed),
+        hard,
+        rejection,
     }))
 }
