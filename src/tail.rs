@@ -10,11 +10,13 @@ pub(super) struct Choice {
 }
 
 type Board = (Vec<usize>, Vec<usize>);
+const DISPLAY_LIMIT: usize = 20;
 
 pub(super) struct TailSearch<'a> {
     ranker: Search<'a>,
     shortlist: NonZeroUsize,
     memo: HashMap<Board, Choice>,
+    baseline_memo: HashMap<Board, Choice>,
 }
 
 impl<'a> TailSearch<'a> {
@@ -27,30 +29,98 @@ impl<'a> TailSearch<'a> {
             },
             shortlist,
             memo: HashMap::new(),
+            baseline_memo: HashMap::new(),
         }
     }
 
     pub(super) fn start(&mut self, legal: &[usize], answers: &[usize], guess: usize) -> Choice {
         // A specified opener is scored even if it creates only one feedback bucket.
-        let counts = self.evaluate(legal, answers, guess, None).unwrap();
+        let counts = self.evaluate(legal, answers, guess, None, false).unwrap();
         Choice { guess, counts }
     }
 
-    pub(super) fn choose(&mut self, legal: &[usize], answers: &[usize]) -> Choice {
+    pub(super) fn suggestions(&mut self, legal: &[usize], answers: &[usize]) -> Vec<Choice> {
+        if let [guess] = *answers {
+            return vec![Choice {
+                guess,
+                counts: vec![1],
+            }];
+        }
+
+        // Rerank the tail shortlist, then fill the display in baseline order.
+        let limit = DISPLAY_LIMIT.min(answers.len());
+        let width = self.shortlist.get();
+        let candidates = self.ranker.ranked(legal, answers, width.max(limit));
+        let mut choices: Vec<_> = candidates
+            .iter()
+            .take(width)
+            .filter(|row| row.patterns > 1)
+            .map(|row| self.start(legal, answers, row.guess))
+            .collect();
+        choices.sort_by(|a, b| compare(&a.counts, &b.counts).then(a.guess.cmp(&b.guess)));
+        for row in candidates.iter().skip(width).filter(|row| row.patterns > 1) {
+            if choices.len() == limit {
+                break;
+            }
+            let counts = self
+                .evaluate(legal, answers, row.guess, None, true)
+                .unwrap();
+            choices.push(Choice {
+                guess: row.guess,
+                counts,
+            });
+        }
+        choices.truncate(limit);
+        choices
+    }
+
+    fn choose(&mut self, legal: &[usize], answers: &[usize], baseline: bool) -> Choice {
         if let [guess] = *answers {
             return Choice {
                 guess,
                 counts: vec![1],
             };
         }
-        let key = (legal.to_vec(), answers.to_vec());
-        if let Some(choice) = self.memo.get(&key) {
+        let key = (
+            if self.ranker.hard {
+                legal.to_vec()
+            } else {
+                Vec::new()
+            },
+            answers.to_vec(),
+        );
+        if let Some(choice) = self.memo(baseline).get(&key) {
             return choice.clone();
         }
 
-        // The baseline supplies the same fixed-width shortlist at every board.
-        let guesses = self.ranker.ranked(legal, answers, self.shortlist.get());
+        // A perfect split is optimal for both policies. A direct hit wins the tie.
+        let d = self.ranker.dictionary;
+        let direct = answers
+            .iter()
+            .copied()
+            .find(|&word| d.pattern_count(word, answers) == answers.len());
+        let perfect = direct.or_else(|| {
+            (answers.len() <= 12)
+                .then(|| {
+                    legal
+                        .iter()
+                        .copied()
+                        .find(|&word| d.pattern_count(word, answers) == answers.len())
+                })
+                .flatten()
+        });
+        if let Some(guess) = perfect {
+            let hit = usize::from(direct.is_some());
+            let choice = Choice {
+                guess,
+                counts: vec![hit, answers.len() - hit],
+            };
+            self.memo(baseline).insert(key, choice.clone());
+            return choice;
+        }
 
+        let width = if baseline { 1 } else { self.shortlist.get() };
+        let guesses = self.ranker.ranked(legal, answers, width);
         let mut best: Option<Choice> = None;
         for candidate in guesses {
             // A non-splitting guess would add a turn with no progress.
@@ -58,7 +128,27 @@ impl<'a> TailSearch<'a> {
                 continue;
             }
             let guess = candidate.guess;
-            let Some(counts) = self.evaluate(legal, answers, guess, best.as_ref()) else {
+            if let Some(old) = &best {
+                // At most one answer per feedback bucket can be solved on the next turn.
+                let hit = usize::from(answers.binary_search(&guess).is_ok());
+                let bound = [
+                    hit,
+                    candidate.patterns - hit,
+                    answers.len() - candidate.patterns,
+                ];
+                let bound = if bound[2] == 0 {
+                    &bound[..2]
+                } else {
+                    &bound[..]
+                };
+                if !compare(bound, &old.counts)
+                    .then(guess.cmp(&old.guess))
+                    .is_lt()
+                {
+                    continue;
+                }
+            }
+            let Some(counts) = self.evaluate(legal, answers, guess, best.as_ref(), baseline) else {
                 continue;
             };
             let better = best.as_ref().is_none_or(|old| {
@@ -71,8 +161,16 @@ impl<'a> TailSearch<'a> {
             }
         }
         let best = best.expect("a possible answer makes progress");
-        self.memo.insert(key, best.clone());
+        self.memo(baseline).insert(key, best.clone());
         best
+    }
+
+    fn memo(&mut self, baseline: bool) -> &mut HashMap<Board, Choice> {
+        if baseline {
+            &mut self.baseline_memo
+        } else {
+            &mut self.memo
+        }
     }
 
     fn evaluate(
@@ -81,6 +179,7 @@ impl<'a> TailSearch<'a> {
         answers: &[usize],
         guess: usize,
         best: Option<&Choice>,
+        baseline: bool,
     ) -> Option<Vec<usize>> {
         let d = self.ranker.dictionary;
         let mut groups = HashMap::<u8, Vec<usize>>::new();
@@ -109,7 +208,7 @@ impl<'a> TailSearch<'a> {
                 } else {
                     legal
                 };
-                add(&mut counts, &self.choose(legal, &group).counts);
+                add(&mut counts, &self.choose(legal, &group, baseline).counts);
             }
             // The remaining groups can only add solves to the histogram.
             if best.is_some_and(|old| compare(&counts, &old.counts).is_gt()) {
@@ -151,6 +250,7 @@ mod tests {
         let d = Dictionary {
             words: words("batch\ncatch\nchamp\nhatch\nmatch\npatch"),
             short: vec![true, true, false, true, true, true],
+            patterns: None,
         };
         let answers = [0, 1, 3, 4, 5];
         let legal = [0, 1, 2, 3, 4, 5];
@@ -160,7 +260,7 @@ mod tests {
             memo: Memo::new(),
         };
         let baseline = ranker.ranked(&legal, &answers, 1)[0].guess;
-        let choice = TailSearch::new(&d, true, NonZeroUsize::MIN).choose(&legal, &answers);
+        let choice = TailSearch::new(&d, true, NonZeroUsize::MIN).choose(&legal, &answers, false);
         assert_eq!(choice.guess, baseline);
         assert_eq!(choice.guess, 2);
         assert_eq!(choice.counts.iter().sum::<usize>(), answers.len());

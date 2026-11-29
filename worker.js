@@ -1,5 +1,5 @@
 import {hardHintFilter} from './solver.js';
-import {tailSuggestion} from './tail.js';
+import {tailSuggestions} from './tail.js';
 
 // Each job owns one worker. A new board or option selection cancels the old job.
 self.onmessage = ({data}) => {
@@ -15,5 +15,7 @@ self.onmessage = ({data}) => {
     const guesses = pool === 'short' ? base.filter(word => data.short.has(word)) : base;
     const fallback = pool === 'mixed' && !short.length;
     const answers = pool === 'long' || fallback ? survivors : short;
-    self.postMessage({fallback, result: tailSuggestion(guesses, answers, data.hard, data.effort)});
+    const rows = tailSuggestions(guesses, answers, data.hard, data.effort,
+        row => self.postMessage({fallback, row}));
+    self.postMessage({fallback, rows});
 };

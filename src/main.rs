@@ -1,4 +1,5 @@
 mod cli;
+mod openings;
 mod tail;
 use cli::Pool;
 use std::cmp::Reverse;
@@ -95,6 +96,7 @@ fn parse(row: &str) -> Option<(Word, u8)> {
 struct Dictionary {
     words: Vec<Word>,
     short: Vec<bool>,
+    patterns: Option<Vec<u8>>,
 }
 
 fn words(data: &str) -> Vec<Word> {
@@ -115,7 +117,11 @@ impl Dictionary {
         for word in words(include_str!("../short.txt")) {
             short[long.binary_search(&word).expect("short word in dictionary")] = true;
         }
-        Self { words: long, short }
+        Self {
+            words: long,
+            short,
+            patterns: None,
+        }
     }
 
     fn start_word(&self, word: &str) -> Result<usize, String> {
@@ -133,16 +139,36 @@ impl Dictionary {
     }
 
     fn pattern(&self, guess: usize, answer: usize) -> u8 {
-        feedback(self.words[guess], self.words[answer])
+        self.patterns.as_ref().map_or_else(
+            || feedback(self.words[guess], self.words[answer]),
+            |matrix| matrix[guess * self.words.len() + answer],
+        )
     }
 
     fn pattern_count(&self, guess: usize, answers: &[usize]) -> usize {
-        let mut seen = [false; 243];
-        for &answer in answers {
-            seen[self.pattern(guess, answer) as usize] = true;
+        let mut seen = [0u64; 4];
+        let mut count = 0;
+        if let Some(matrix) = &self.patterns {
+            let width = self.words.len();
+            let row = &matrix[guess * width..][..width];
+            for &answer in answers {
+                count += record_pattern(&mut seen, row[answer]);
+            }
+        } else {
+            for &answer in answers {
+                count += record_pattern(&mut seen, self.pattern(guess, answer));
+            }
         }
-        seen.into_iter().filter(|&present| present).count()
+        count
     }
+}
+
+fn record_pattern(seen: &mut [u64; 4], pattern: u8) -> usize {
+    let slot = &mut seen[usize::from(pattern >> 6)];
+    let bit = 1u64 << (pattern & 63);
+    let new = usize::from(*slot & bit == 0);
+    *slot |= bit;
+    new
 }
 
 // Histories with the same candidate answers may still permit different probes.
@@ -170,35 +196,64 @@ impl Search<'_> {
         for (pattern, group) in groups {
             let continuation = if group.len() == 1 {
                 1
+            } else if group.len() == 2 {
+                3
             } else {
                 // The branch answers match the full pattern. Its probes only need the hints.
-                let next = if self.hard {
+                let next;
+                let legal = if self.hard {
                     let hints = Hints::new(d.words[guess], pattern);
-                    legal
+                    next = legal
                         .iter()
                         .copied()
                         .filter(|&w| hints.allows(d.words[w]))
-                        .collect()
+                        .collect::<Vec<_>>();
+                    &next
                 } else {
-                    legal.to_vec()
+                    legal
                 };
-                self.best_cost(next, group)
+                self.best_cost(legal, group)
             };
             cost += continuation;
         }
         cost
     }
 
-    fn best_cost(&mut self, legal: Vec<usize>, answers: Vec<usize>) -> usize {
-        let key = (legal, answers);
+    fn best_cost(&mut self, legal: &[usize], answers: Vec<usize>) -> usize {
+        // Regular-mode guesses are fixed for this entire search.
+        let key = (
+            if self.hard {
+                legal.to_vec()
+            } else {
+                Vec::new()
+            },
+            answers,
+        );
         if let Some(&cost) = self.memo.get(&key) {
             return cost;
         }
-        let (legal, answers) = &key;
+        let answers = &key.1;
+        let small = answers.len() <= 12;
+        if small
+            && answers
+                .iter()
+                .any(|&guess| self.dictionary.pattern_count(guess, answers) == answers.len())
+        {
+            return 2 * answers.len() - 1;
+        }
+        if answers.len() == 3 {
+            return 6;
+        }
+
         let mut maximum = 0;
         let mut guesses = Vec::new();
         for &guess in legal {
             let patterns = self.dictionary.pattern_count(guess, answers);
+            if small && patterns == answers.len() {
+                let cost = 2 * answers.len();
+                self.memo.insert(key, cost);
+                return cost;
+            }
             if patterns > maximum {
                 maximum = patterns;
                 guesses.clear();
@@ -212,6 +267,10 @@ impl Search<'_> {
         let best = if maximum == answers.len() {
             let hit = guesses.iter().any(|g| answers.binary_search(g).is_ok());
             2 * answers.len() - usize::from(hit)
+        } else if maximum + 1 == answers.len() {
+            // The only multi-answer bucket is a pair, which takes exactly three guesses in total.
+            let hit = guesses.iter().any(|g| answers.binary_search(g).is_ok());
+            2 * answers.len() + 1 - usize::from(hit)
         } else {
             guesses
                 .into_iter()
@@ -236,21 +295,35 @@ impl Search<'_> {
             .iter()
             .map(|&guess| (guess, self.dictionary.pattern_count(guess, answers)))
             .collect();
-        candidates.sort_unstable_by_key(|&(_, patterns)| Reverse(patterns));
-
         // Score the whole boundary tie before choosing the last displayed word.
-        let cutoff = candidates.get(limit - 1).map_or(0, |entry| entry.1);
+        let cutoff = if limit < candidates.len() {
+            candidates
+                .select_nth_unstable_by_key(limit - 1, |&(_, patterns)| Reverse(patterns))
+                .1
+                .1
+        } else {
+            0
+        };
         let mut rows: Vec<_> = candidates
             .into_iter()
-            .take_while(|&(_, patterns)| patterns >= cutoff)
+            .filter(|&(_, patterns)| patterns >= cutoff)
             .map(|(guess, patterns)| Suggestion {
                 guess,
                 patterns,
-                total: self.branch_cost(legal, answers, guess),
+                total: if patterns == answers.len() || patterns + 1 == answers.len() {
+                    let hit = usize::from(answers.binary_search(&guess).is_ok());
+                    2 * answers.len() + (answers.len() - patterns) - hit
+                } else {
+                    self.branch_cost(legal, answers, guess)
+                },
             })
             .collect();
-        rows.sort_by_key(|row| (Reverse(row.patterns), row.total, row.guess));
-        rows.truncate(limit);
+        let key = |row: &Suggestion| (Reverse(row.patterns), row.total, row.guess);
+        if limit < rows.len() {
+            rows.select_nth_unstable_by_key(limit, key);
+            rows.truncate(limit);
+        }
+        rows.sort_unstable_by_key(key);
         rows
     }
 }
@@ -314,27 +387,29 @@ fn show_suggestions(
         guesses
     };
     let mut search = tail::TailSearch::new(d, options.hard, options.tail);
-    let result = match start {
-        Some(guess) if turns_played == 0 => search.start(guesses, targets, guess),
-        _ => search.choose(guesses, targets),
+    let rows = match start {
+        Some(guess) if turns_played == 0 => vec![search.start(guesses, targets, guess)],
+        _ => search.suggestions(guesses, targets),
     };
-    let word = std::str::from_utf8(&d.words[result.guess]).unwrap();
-    let marker = if d.short[result.guess] { "*" } else { " " };
-    let total: usize = result
-        .counts
-        .iter()
-        .enumerate()
-        .map(|(i, count)| (i + 1) * count)
-        .sum();
-    let mean = total as f64 / targets.len() as f64 + turns_played as f64;
-    let distribution = result
-        .counts
-        .iter()
-        .enumerate()
-        .map(|(i, count)| format!("{}={count}", i + 1 + turns_played))
-        .collect::<Vec<_>>()
-        .join(" ");
-    println!("{marker}{word}  {mean:.3} mean total turns  {distribution}");
+    for result in rows {
+        let word = std::str::from_utf8(&d.words[result.guess]).unwrap();
+        let marker = if d.short[result.guess] { "*" } else { " " };
+        let total: usize = result
+            .counts
+            .iter()
+            .enumerate()
+            .map(|(i, count)| (i + 1) * count)
+            .sum();
+        let mean = total as f64 / targets.len() as f64 + turns_played as f64;
+        let distribution = result
+            .counts
+            .iter()
+            .enumerate()
+            .map(|(i, count)| format!("{}={count}", i + 1 + turns_played))
+            .collect::<Vec<_>>()
+            .join(" ");
+        println!("{marker}{word}  {mean:.3} mean total turns  {distribution}");
+    }
 }
 
 fn render_row(line: &str, word: Word, pattern: u8) -> String {
@@ -360,7 +435,11 @@ fn run() -> Result<(), String> {
         println!("{}", cli::HELP);
         return Ok(());
     };
-    let d = Dictionary::load();
+    let mut d = Dictionary::load();
+    if options.web_openings {
+        return openings::write(&mut d, options.tail, io::stdout().lock())
+            .map_err(|e| e.to_string());
+    }
     let all: Vec<_> = (0..d.words.len()).collect();
     let mut history: Vec<Turn> = Vec::new();
     let mut start = options
@@ -572,6 +651,7 @@ mod tests {
         let d = Dictionary {
             words: words("light\nmight\nnight\nright\nsight"),
             short: vec![true; 5],
+            patterns: None,
         };
         let ids = [0, 1, 2, 3, 4];
         let mut search = Search {

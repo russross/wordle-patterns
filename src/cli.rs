@@ -2,6 +2,7 @@ use std::num::NonZeroUsize;
 
 pub const HELP: &str = "\
 Usage: wordle-patterns [--dict DICTIONARY] [--hard | --no-hard] [--tail N] [--start WORD]
+       wordle-patterns --web-openings [--tail N]
 
 Dictionary choices (--dict, --dictionary):
   mixed     Long-list guesses scored against short-list answers (default).
@@ -15,14 +16,16 @@ Scoring:
             Minimize counts of the longest games first.
             Use --tail 1 for the max-buckets baseline.
   Baseline ranking uses most feedback buckets, then lowest mean turns.
+  --web-openings  Write opening-cache JSON for every dictionary and Hard Mode setting.
   --start WORD  Show the opening histogram for WORD without recording a guess.
   Scoring includes continuations beyond turn six.
 
 Play:
   Enter five letters with feedback: uppercase green, .lowercase yellow,
   lowercase gray (example: aR.isE). Press Return once to show suggestions now
-  and after each subsequent valid row. The solver shows its best guess
-  and the predicted distribution of total game lengths.
+  and after each subsequent valid row. The solver shows up to 20 guesses,
+  capped by the number of possible answers. The first N candidates use tail
+  search. Additional rows follow the baseline and use effort one.
   History shows the short and long counts after each guess.
   Commands: $short, $long, $mixed, $hard (toggle), $undo, $reset.
   Use $start WORD on an empty board. Recording feedback or using $reset clears it.
@@ -54,6 +57,7 @@ pub struct Options {
     pub hard: bool,
     pub tail: NonZeroUsize,
     pub start: Option<String>,
+    pub web_openings: bool,
 }
 
 pub fn options(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
@@ -61,12 +65,17 @@ pub fn options(mut args: impl Iterator<Item = String>) -> Result<Option<Options>
     let mut hard = true;
     let mut tail = NonZeroUsize::new(12).unwrap();
     let mut start = None;
+    let mut web_openings = false;
     while let Some(arg) = args.next() {
         if matches!(arg.as_str(), "-h" | "--help") {
             return Ok(None);
         }
         if matches!(arg.as_str(), "--hard" | "--no-hard") {
             hard = arg == "--hard";
+            continue;
+        }
+        if arg == "--web-openings" {
+            web_openings = true;
             continue;
         }
         let (flag, inline) = arg
@@ -105,10 +114,14 @@ pub fn options(mut args: impl Iterator<Item = String>) -> Result<Option<Options>
         }
         return Err(format!("unexpected argument '{arg}'"));
     }
+    if web_openings && start.is_some() {
+        return Err("--web-openings cannot be combined with --start".into());
+    }
     Ok(Some(Options {
         pool: pool.unwrap_or(Pool::Mixed),
         hard,
         tail,
         start,
+        web_openings,
     }))
 }

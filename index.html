@@ -5,20 +5,29 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Wordle Patterns</title>
 <link rel="stylesheet" href="style.css">
-<script type="module" src="app.js"></script>
+<script type="module">
+import('./app.js').catch(error => {
+    const status = document.getElementById('hint');
+    status.textContent = error.message.startsWith('Could not load ') ?
+        error.message : 'Could not load the solver code.';
+    const retry = document.createElement('button');
+    retry.textContent = 'Retry';
+    retry.onclick = () => location.reload();
+    document.getElementById('reports').replaceChildren(retry);
+});
+</script>
 </head>
 <body><main>
 <header>
 <select id="pool" aria-label="Recommendation dictionary"><option value="mixed">Mixed dictionary</option><option value="short">Short dictionary</option><option value="long">Long dictionary</option></select>
 <label class="toggle"><input id="hard" type="checkbox" checked> Hard mode</label>
 <label class="effort">Effort <select id="effort"></select></label>
-<button id="reset">Start over</button>
-<output id="status">Loading</output>
+<button id="reset" aria-label="Start over">🔄</button>
 <button id="help-button" aria-label="Help" aria-haspopup="dialog" aria-controls="help">?</button>
 </header>
 <section class="play" aria-label="Guess board">
 <div tabindex="-1" id="board" aria-label="Guess history"></div>
-<p id="hint" role="status">Type a word, tap tiles to set colors, then press Enter.</p>
+<p id="hint" role="status">Loading solver…</p>
 </section>
 <section class="results" aria-label="Suggestions">
 <div id="scroll" tabindex="0" aria-label="Scrollable suggestions"><div id="reports"></div></div>
@@ -32,7 +41,7 @@
 
 <h2>Enter your board</h2>
 <p>Type a guess or tap a suggestion to fill the current row. Tap each letter to cycle through its possible colors until the row matches your game. Earlier clues can force a tile’s color. Use backspace to edit, then press <strong>Enter</strong> to record the row and update the suggestions.</p>
-<p>The <strong>Short</strong> and <strong>Long</strong> counts beside each guess show how many words in each list still fit every clue through that row. Tap ↩️ to remove the last guess, or <strong>Start over</strong> to clear the board.</p>
+<p>The <strong>Short</strong> and <strong>Long</strong> counts beside each guess show how many words in each list still fit every clue through that row. Tap ↩️ to remove the last guess, or 🔄 to clear the board.</p>
 
 <h2>Choose a dictionary</h2>
 <p><strong>Short</strong> uses the last canonical list of Wordle solutions from before the New York Times appointed a Wordle editor and stopped using a fixed solution list. This mode draws guesses and possible answers from that list.</p>
@@ -41,8 +50,8 @@
 <p><strong>Hard mode</strong> keeps green letters in place and requires the revealed copies of yellow letters. Gray letters and previously yellow positions can be reused. Switch it off to allow any guess in the selected guess list. Possible answers always have to match every recorded clue. You can change either setting mid-game and enter any long-list guess whose feedback fits the board.</p>
 
 <h2>Read the suggestions</h2>
-<p><strong>Effort</strong> sets how many guesses to consider at each step. The default is 12. Effort 1 follows the guess with the most feedback patterns, using mean guesses to break ties. Higher effort considers more guesses and minimizes the number of longest games first.</p>
-<p>An <strong>*</strong> marks a short-list word. The table shows how many remaining answers are predicted to take each number of total turns, including guesses already made and any solves beyond six.</p>
+<p><strong>Effort</strong> sets how many guesses to consider at each step. The default is 12. Effort 1 follows the guess with the most feedback patterns, using mean guesses to break ties. The first group uses the selected effort and minimizes the number of longest games first. Additional rows use Effort 1 and appear in baseline order. The table shows up to 20 guesses, capped by the number of remaining answers.</p>
+<p>An <strong>*</strong> marks a short-list word. Each numbered column shows how many remaining answers are predicted to take that many total turns, including guesses already made and solves beyond six. Tap a word to use it as the next guess.</p>
 </div>
 </dialog>
 </body>
