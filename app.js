@@ -1,12 +1,15 @@
-import {colorMasks, dictionarySignature, feedback, places} from './solver.js';
+import {colorMasks, dictionarySignature, loadSolver, places} from './solver.js';
 import {compareHistograms, DEFAULT_EFFORT} from './tail.js';
 
 const $ = id => document.getElementById(id);
 const colors = ['gray', 'yellow', 'green'];
 const history = [];
-let words = [], short = new Set();
+let words = [], short = new Set(), feedback;
 let draft = '', tiles = [], masks = [];
-let worker;
+let worker, activeSearch, nextSearch;
+let tableReady = false;
+let buildProgressBar;
+let completedTableRows = 0;
 let openings;
 const survivors = () => history.at(-1)?.remaining ?? words;
 const solved = () => history.at(-1)?.pattern === 242;
@@ -24,11 +27,6 @@ function element(tag, text = '', className = '') {
 function render() {
     const board = $('board');
     board.replaceChildren();
-    const labels = element('div', '', 'board-row board-label');
-    const spacer = element('span');
-    spacer.style.gridColumn = 'span 6';
-    labels.append(spacer, element('span','Short'), element('span','Long'));
-    board.append(labels);
     for (let row = 0; row < 6; row++) {
         const past = history[row];
         const current = row === history.length && !finished();
@@ -61,8 +59,17 @@ function render() {
             };
             line.append(tile);
         }
-        line.append(element('span',past ? format.format(past.shortCount) : '', 'count'),
-            element('span',past ? format.format(past.remaining.length) : '', 'count'));
+        // Put the column labels beside the first guess so they share its height.
+        for (const [label, value] of [['Short', past?.shortCount], ['Long', past?.remaining.length]]) {
+            const cell = element('span', '', 'count');
+            if (row === 0) cell.append(element('span', label, 'board-label'));
+            if (value !== undefined) {
+                const number = element('span', format.format(value));
+                number.setAttribute('aria-label', label + ' candidates: ' + format.format(value));
+                cell.append(number);
+            }
+            line.append(cell);
+        }
         board.append(line);
     }
     // Keyboard colors summarize the strongest recorded evidence for each letter.
@@ -104,7 +111,7 @@ function edit(key) {
 }
 
 function refreshDraft() {
-    masks = colorMasks(draft, survivors());
+    masks = colorMasks(draft, survivors(), feedback);
     tiles = tiles.map((value,i) => masks[i] & (1 << value) ? value : colors.findIndex((_,c) => masks[i] & (1 << c)));
     $('hint').textContent = instruction;
     render();
@@ -126,9 +133,13 @@ function showSuggestions(container, rows, fallback, done) {
     table.setAttribute('aria-label', 'Ranked guesses and predicted game lengths');
     const head = table.createTHead().insertRow();
     const longest = Math.max(...rows.map(row => row.counts.length));
-    for (const label of ['Word', 'Mean turns', ...Array.from({length:longest}, (_, i) => history.length + i + 1)]) {
+    for (const label of ['Word', 'Mean', ...Array.from({length:longest}, (_, i) => history.length + i + 1)]) {
         const heading = element('th', String(label));
         heading.scope = 'col';
+        if (label === 'Mean') {
+            heading.title = 'Mean turns';
+            heading.setAttribute('aria-label', 'Mean turns');
+        }
         head.append(heading);
     }
     const body = table.createTBody();
@@ -154,10 +165,71 @@ function showSuggestions(container, rows, fallback, done) {
     if (focused) container.querySelector(`[data-word="${focused}"]`)?.focus({preventScroll:true});
 }
 
+// Keep the precomputed table in one worker. Superseded searches finish in
+// the background while only the latest board waits to be submitted.
+function dispatchSearch() {
+    if (!tableReady || activeSearch || !nextSearch) return;
+    activeSearch = nextSearch;
+    nextSearch = undefined;
+    activeSearch.start();
+    worker.postMessage(activeSearch.input);
+}
+
+function startWorker() {
+    tableReady = false;
+    completedTableRows = 0;
+    const job = new Worker('./worker.js', {type:'module'});
+    job.onmessage = ({data}) => {
+        if (data.completed !== undefined) {
+            completedTableRows = data.completed;
+            if (buildProgressBar) buildProgressBar.value = completedTableRows;
+            return;
+        }
+        if (data.ready) {
+            tableReady = true;
+            buildProgressBar?.remove();
+            dispatchSearch();
+            return;
+        }
+        const search = activeSearch;
+        if (data.startup) {
+            buildProgressBar?.remove();
+            const latest = nextSearch ?? search;
+            activeSearch = nextSearch = worker = undefined;
+            job.terminate();
+            latest?.receive?.(data);
+            return;
+        }
+        search?.receive?.(data);
+        if (!data.row) {
+            activeSearch = undefined;
+            dispatchSearch();
+        }
+    };
+    job.onerror = job.onmessageerror = () => {
+        buildProgressBar?.remove();
+        const search = nextSearch ?? activeSearch;
+        activeSearch = nextSearch = worker = undefined;
+        job.terminate();
+        search?.receive?.({failed:true});
+    };
+    return job;
+}
+
+function tableProgress() {
+    const bar = element('progress', '', 'table-progress');
+    bar.setAttribute('aria-label', 'Building feedback lookup table');
+    bar.max = words.length;
+    bar.value = completedTableRows;
+    buildProgressBar = bar;
+    return bar;
+}
+
 function refresh() {
-    worker?.terminate();
-    worker = undefined;
+    if (activeSearch) activeSearch.receive = undefined;
+    nextSearch = undefined;
     const reports = $('reports');
+    buildProgressBar = undefined;
     reports.replaceChildren();
     $('scroll').scrollTop = 0;
     if (!words.length) return;
@@ -172,6 +244,9 @@ function refresh() {
     const list = element('div');
     reports.append(list);
     if (Array.isArray(opening) && opening.length === 20) {
+        if (worker && !tableReady) {
+            list.before(tableProgress());
+        }
         showSuggestions(list, opening, false, true);
         return;
     }
@@ -182,10 +257,10 @@ function refresh() {
     showSuggestions(list, [...pending.values()], false, false);
     const loading = element('p', '', 'message');
     loading.setAttribute('role', 'status');
-    const label = element('span', opening ? 'Calculating more suggestions…' : 'Calculating suggestions…');
+    const label = element('span');
     const cancel = element('button', 'Cancel');
-    loading.append(label, ' ', cancel);
-    reports.append(loading);
+    if (preview.length && worker && !tableReady) list.before(loading);
+    else reports.append(loading);
 
     const showRetry = (text, role) => {
         const retry = element('button', 'Retry');
@@ -194,25 +269,35 @@ function refresh() {
         loading.replaceChildren(text, ' ', retry);
     };
     const failed = () => showRetry('Could not load or run the suggestion worker.', 'alert');
-    let job;
     try {
-        job = new Worker('./worker.js', {type:'module'});
+        worker ??= startWorker();
     } catch {
         failed();
         return;
     }
-    worker = job;
-    const stop = () => {
-        worker = undefined;
-        job.terminate();
+    const clues = history.map(({word, pattern}) => ({word, pattern}));
+    if (tableReady) {
+        label.textContent = 'Waiting for previous search…';
+        loading.append(label, ' ', cancel);
+    } else {
+        loading.append(tableProgress());
+    }
+    const search = {
+        input:{clues,pool,hard,effort},
+        start() {
+            reports.append(loading);
+            loading.replaceChildren(label, ' ', cancel);
+            label.textContent = opening ? 'Calculating more suggestions…' : 'Calculating suggestions…';
+        },
+        receive
     };
     cancel.onclick = () => {
-        if (worker !== job) return;
-        stop();
+        if (nextSearch === search) nextSearch = undefined;
+        search.receive = undefined;
         showRetry('Calculation canceled.', 'status');
     };
-    job.onmessage = ({data}) => {
-        if (worker !== job) return;
+    function receive(data) {
+        if (data.failed) { failed(); return; }
         if (data.row) {
             pending.set(data.row.word, data.row);
             const rows = [...pending.values()].sort((a, b) =>
@@ -223,15 +308,9 @@ function refresh() {
         }
         showSuggestions(list, data.rows, data.fallback, true);
         loading.remove();
-        stop();
-    };
-    job.onerror = job.onmessageerror = () => {
-        if (worker !== job) return;
-        stop();
-        failed();
-    };
-    const clues = history.map(({word, pattern}) => ({word, pattern}));
-    job.postMessage({words,short,survivors:survivors(),clues,pool,hard,effort});
+    }
+    nextSearch = search;
+    dispatchSearch();
 }
 
 function updateBoard() {
@@ -275,22 +354,10 @@ for (let effort = 1; effort <= 32; effort++) {
 $('effort').value = String(DEFAULT_EFFORT);
 $('pool').onchange = $('hard').onchange = $('effort').onchange = () => refresh();
 $('reset').onclick = () => { history.length = 0; clearDraft(); updateBoard(); };
-async function load(name) {
-    try {
-        const response = await fetch(name, {signal:AbortSignal.timeout(15000)});
-        if (!response.ok) throw Error(response.status);
-        const list = (await response.text()).trim().split(/\s+/).sort();
-        if (!list.every(word => /^[a-z]{5}$/.test(word))) throw Error('Invalid dictionary');
-        return list;
-    } catch {
-        throw Error(`Could not load ${name}.`);
-    }
-}
-const lists = await Promise.all([load('words.txt'), load('short.txt'),
+worker = startWorker();
+const [solver, cache] = await Promise.all([loadSolver(),
     fetch('opening.json', {signal:AbortSignal.timeout(5000)})
         .then(r => r.ok ? r.json() : null).catch(() => null)]);
-words = lists[0];
-short = new Set(lists[1]);
-// Only reuse the bundled opening when both dictionaries match its inputs.
-if (lists[2]?.algorithm === 'tail-v1' && lists[2].signature === dictionarySignature(words, lists[1])) openings = lists[2].modes;
+({words, short, feedback} = solver);
+if (cache?.algorithm === 'tail-v1' && cache.signature === dictionarySignature(words, [...short])) openings = cache.modes;
 updateBoard();

@@ -1,4 +1,5 @@
 use std::num::NonZeroUsize;
+use wordle_patterns::Pool;
 
 pub const HELP: &str = "\
 Usage: wordle-patterns [--dict DICTIONARY] [--hard | --no-hard] [--tail N] [--start WORD]
@@ -34,23 +35,6 @@ Press Ctrl-D to exit. Use -h or --help to show this help.
 Examples:
   wordle-patterns --dict short
   wordle-patterns --dict long";
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Pool {
-    Short,
-    Long,
-    Mixed,
-}
-
-impl Pool {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Short => "short",
-            Self::Long => "long",
-            Self::Mixed => "mixed",
-        }
-    }
-}
 
 pub struct Options {
     pub pool: Pool,

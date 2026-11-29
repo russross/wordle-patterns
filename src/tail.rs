@@ -4,15 +4,15 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 
 #[derive(Clone)]
-pub(super) struct Choice {
-    pub(super) guess: usize,
-    pub(super) counts: Vec<usize>,
+pub struct Choice {
+    pub guess: usize,
+    pub counts: Vec<usize>,
 }
 
 type Board = (Vec<usize>, Vec<usize>);
 const DISPLAY_LIMIT: usize = 20;
 
-pub(super) struct TailSearch<'a> {
+pub struct TailSearch<'a> {
     ranker: Search<'a>,
     shortlist: NonZeroUsize,
     memo: HashMap<Board, Choice>,
@@ -20,12 +20,13 @@ pub(super) struct TailSearch<'a> {
 }
 
 impl<'a> TailSearch<'a> {
-    pub(super) fn new(dictionary: &'a Dictionary, hard: bool, shortlist: NonZeroUsize) -> Self {
+    pub fn new(dictionary: &'a Dictionary, hard: bool, shortlist: NonZeroUsize) -> Self {
         Self {
             ranker: Search {
                 dictionary,
                 hard,
                 memo: Memo::new(),
+                direct_splits: HashMap::new(),
             },
             shortlist,
             memo: HashMap::new(),
@@ -33,13 +34,25 @@ impl<'a> TailSearch<'a> {
         }
     }
 
-    pub(super) fn start(&mut self, legal: &[usize], answers: &[usize], guess: usize) -> Choice {
+    pub fn start(&mut self, legal: &[usize], answers: &[usize], guess: usize) -> Choice {
         // A specified opener is scored even if it creates only one feedback bucket.
         let counts = self.evaluate(legal, answers, guess, None, false).unwrap();
         Choice { guess, counts }
     }
 
-    pub(super) fn suggestions(&mut self, legal: &[usize], answers: &[usize]) -> Vec<Choice> {
+    pub fn suggestions(&mut self, legal: &[usize], answers: &[usize]) -> Vec<Choice> {
+        self.suggestions_with_progress(legal, answers, |_| {})
+    }
+
+    pub fn suggestions_with_progress(
+        &mut self,
+        legal: &[usize],
+        answers: &[usize],
+        mut progress: impl FnMut(&Choice),
+    ) -> Vec<Choice> {
+        if answers.is_empty() {
+            return Vec::new();
+        }
         if let [guess] = *answers {
             return vec![Choice {
                 guess,
@@ -50,12 +63,44 @@ impl<'a> TailSearch<'a> {
         // Rerank the tail shortlist, then fill the display in baseline order.
         let limit = DISPLAY_LIMIT.min(answers.len());
         let width = self.shortlist.get();
+        // When every legal word shares four positions, those greens consume
+        // their letters first. Only a direct hit can distinguish one answer.
+        let words = self.ranker.dictionary.words();
+        let first = words[answers[0]];
+        if let Some(slot) = first
+            .iter()
+            .zip(words[answers[1]])
+            .position(|(&a, b)| a != b)
+            && legal.iter().all(|&id| {
+                let mut word = words[id];
+                word[slot] = first[slot];
+                word == first
+            })
+        {
+            // Every answer has one solve on each turn. Dictionary order breaks the tie.
+            let mut rows = Vec::new();
+            for (index, &guess) in answers.iter().take(width.max(limit)).enumerate() {
+                let choice = Choice {
+                    guess,
+                    counts: vec![1; answers.len()],
+                };
+                if index < width {
+                    progress(&choice);
+                }
+                if index < limit {
+                    rows.push(choice);
+                }
+            }
+            return rows;
+        }
+
         let candidates = self.ranker.ranked(legal, answers, width.max(limit));
         let mut choices: Vec<_> = candidates
             .iter()
             .take(width)
             .filter(|row| row.patterns > 1)
             .map(|row| self.start(legal, answers, row.guess))
+            .inspect(|choice| progress(choice))
             .collect();
         choices.sort_by(|a, b| compare(&a.counts, &b.counts).then(a.guess.cmp(&b.guess)));
         for row in candidates.iter().skip(width).filter(|row| row.patterns > 1) {
@@ -93,27 +138,21 @@ impl<'a> TailSearch<'a> {
             return choice.clone();
         }
 
-        // A perfect split is optimal for both policies. A direct hit wins the tie.
+        // The caller already checked answer probes. A perfect split by any other
+        // legal guess solves every answer on the following turn.
         let d = self.ranker.dictionary;
-        let direct = answers
-            .iter()
-            .copied()
-            .find(|&word| d.pattern_count(word, answers) == answers.len());
-        let perfect = direct.or_else(|| {
-            (answers.len() <= 12)
-                .then(|| {
-                    legal
-                        .iter()
-                        .copied()
-                        .find(|&word| d.pattern_count(word, answers) == answers.len())
-                })
-                .flatten()
-        });
+        let perfect = (answers.len() <= 12)
+            .then(|| {
+                legal
+                    .iter()
+                    .copied()
+                    .find(|&word| d.pattern_count(word, answers) == answers.len())
+            })
+            .flatten();
         if let Some(guess) = perfect {
-            let hit = usize::from(direct.is_some());
             let choice = Choice {
                 guess,
-                counts: vec![hit, answers.len() - hit],
+                counts: vec![0, answers.len()],
             };
             self.memo(baseline).insert(key, choice.clone());
             return choice;
@@ -195,6 +234,9 @@ impl<'a> TailSearch<'a> {
         for (pattern, group) in groups {
             if group.len() == 1 {
                 add(&mut counts, &[1]);
+            } else if group.len() == 2 || self.ranker.has_direct_split(&group) {
+                // A perfect answer probe fixes the histogram before hard-mode filtering.
+                add(&mut counts, &[1, group.len() - 1]);
             } else {
                 let next;
                 let legal = if self.ranker.hard {
@@ -247,17 +289,18 @@ mod tests {
     fn one_candidate_uses_the_baseline_choice() {
         // An answer guess can only peel one word off the family. CHAMP distinguishes
         // three remaining initials at once and has no direct hit.
-        let d = Dictionary {
-            words: words("batch\ncatch\nchamp\nhatch\nmatch\npatch"),
-            short: vec![true, true, false, true, true, true],
-            patterns: None,
-        };
+        let d = Dictionary::new(
+            words("batch\ncatch\nchamp\nhatch\nmatch\npatch"),
+            vec![true, true, false, true, true, true],
+        );
+        d.prepare();
         let answers = [0, 1, 3, 4, 5];
         let legal = [0, 1, 2, 3, 4, 5];
         let mut ranker = Search {
             dictionary: &d,
             hard: true,
             memo: Memo::new(),
+            direct_splits: HashMap::new(),
         };
         let baseline = ranker.ranked(&legal, &answers, 1)[0].guess;
         let choice = TailSearch::new(&d, true, NonZeroUsize::MIN).choose(&legal, &answers, false);

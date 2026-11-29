@@ -1,0 +1,503 @@
+#[cfg(not(target_arch = "wasm32"))]
+pub mod openings;
+pub mod tail;
+#[cfg(target_arch = "wasm32")]
+mod wasm;
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, OnceLock};
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Pool {
+    Short,
+    Long,
+    Mixed,
+}
+
+impl Pool {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Short => "short",
+            Self::Long => "long",
+            Self::Mixed => "mixed",
+        }
+    }
+}
+
+pub type Word = [u8; 5];
+pub const GREEN: u8 = 242;
+pub const PLACES: [u8; 5] = [81, 27, 9, 3, 1];
+
+pub struct Hints {
+    greens: [u8; 5],
+    yellows: Vec<u8>,
+}
+
+impl Hints {
+    pub fn new(guess: Word, pattern: u8) -> Self {
+        let mut greens = [0; 5];
+        let mut yellows = Vec::new();
+        for (i, place) in PLACES.into_iter().enumerate() {
+            match pattern / place % 3 {
+                2 => greens[i] = guess[i],
+                1 => yellows.push(guess[i]),
+                _ => {}
+            }
+        }
+        Self { greens, yellows }
+    }
+
+    pub fn allows(&self, mut word: Word) -> bool {
+        // Reserve the required greens before checking the remaining letter copies.
+        for (letter, green) in word.iter_mut().zip(self.greens) {
+            if green != 0 {
+                if *letter != green {
+                    return false;
+                }
+                *letter = 0;
+            }
+        }
+        for yellow in &self.yellows {
+            let Some(i) = word.iter().position(|letter| letter == yellow) else {
+                return false;
+            };
+            word[i] = 0;
+        }
+        true
+    }
+}
+
+pub fn feedback(guess: Word, mut answer: Word) -> u8 {
+    let mut tiles = [0; 5];
+    for i in 0..5 {
+        if guess[i] == answer[i] {
+            tiles[i] = 2;
+            answer[i] = 0;
+        }
+    }
+    // Greens consume their copies first. Award yellows in reading order.
+    for i in 0..5 {
+        if tiles[i] == 0
+            && let Some(j) = answer.iter().position(|&c| c == guess[i])
+        {
+            tiles[i] = 1;
+            answer[j] = 0;
+        }
+    }
+    tiles.iter().fold(0, |p, t| p * 3 + t)
+}
+
+pub fn parse(row: &str) -> Option<(Word, u8)> {
+    let mut input = row.trim_end().bytes();
+    let mut word = [0; 5];
+    let mut pattern = 0;
+    for letter in &mut word {
+        let c = input.next()?;
+        let (value, tile) = match c {
+            b'.' | b' ' => {
+                let yellow = input.next()?;
+                if !yellow.is_ascii_lowercase() {
+                    return None;
+                }
+                (yellow, 1)
+            }
+            b'A'..=b'Z' => (c.to_ascii_lowercase(), 2),
+            b'a'..=b'z' => (c, 0),
+            _ => return None,
+        };
+        *letter = value;
+        pattern = pattern * 3 + tile;
+    }
+    input.next().is_none().then_some((word, pattern))
+}
+
+#[derive(Clone)]
+pub struct Dictionary {
+    words: Arc<[Word]>,
+    short: Arc<[bool]>,
+    patterns: Arc<OnceLock<Box<[u8]>>>,
+    columns: Arc<[usize]>,
+}
+
+fn words(data: &str) -> Vec<Word> {
+    data.lines()
+        .map(|s| {
+            s.as_bytes()
+                .try_into()
+                .expect("five-letter dictionary entry")
+        })
+        .collect()
+}
+
+impl Dictionary {
+    pub fn words(&self) -> &[Word] {
+        &self.words
+    }
+
+    pub fn short(&self) -> &[bool] {
+        &self.short
+    }
+
+    pub fn load() -> Self {
+        let dictionary = Self::metadata();
+        dictionary.prepare();
+        dictionary
+    }
+
+    fn metadata() -> Self {
+        static SHARED: LazyLock<Dictionary> = LazyLock::new(|| {
+            let mut long = words(include_str!("../words.txt"));
+            long.sort_unstable();
+            let mut short = vec![false; long.len()];
+            for word in words(include_str!("../short.txt")) {
+                short[long.binary_search(&word).expect("short word in dictionary")] = true;
+            }
+            Dictionary::new(long, short)
+        });
+        SHARED.clone()
+    }
+
+    fn new(words: Vec<Word>, short: Vec<bool>) -> Self {
+        // Score short answers densely even though their dictionary IDs are interleaved.
+        // Place long-only answers after the short list within each row.
+        let short_count = short.iter().filter(|&&member| member).count();
+        let mut next = [0, short_count];
+        let columns = short
+            .iter()
+            .map(|&is_short| {
+                let cursor = &mut next[usize::from(!is_short)];
+                let column = *cursor;
+                *cursor += 1;
+                column
+            })
+            .collect();
+        Self {
+            words: words.into(),
+            short: short.into(),
+            patterns: Arc::default(),
+            columns,
+        }
+    }
+
+    pub fn start_word(&self, word: &str) -> Result<usize, String> {
+        let lowercase = word.to_ascii_lowercase();
+        let word: Word = lowercase
+            .as_bytes()
+            .try_into()
+            .map_err(|_| "Start word must be five letters.".to_owned())?;
+        if !word.iter().all(u8::is_ascii_lowercase) {
+            return Err("Start word must be five letters.".into());
+        }
+        self.words
+            .binary_search(&word)
+            .map_err(|_| format!("Unknown start word '{lowercase}'."))
+    }
+
+    fn prepare(&self) {
+        self.prepare_with_progress(|_| {});
+    }
+
+    fn prepare_with_progress(&self, progress: fn(usize)) {
+        self.patterns.get_or_init(|| {
+            let width = self.words.len();
+            let mut answers = vec![[0; 5]; width];
+            for (&word, &column) in self.words.iter().zip(self.columns.iter()) {
+                answers[column] = word;
+            }
+            let mut table = vec![0; width * width];
+            let fill = |first: usize, rows: &mut [u8]| {
+                for (index, row) in rows.chunks_exact_mut(width).enumerate() {
+                    let guess = self.words[first + index];
+                    for (cell, &answer) in row.iter_mut().zip(&answers) {
+                        *cell = feedback(guess, answer);
+                    }
+                    let completed = first + index + 1;
+                    if completed.is_multiple_of(100) {
+                        progress(completed);
+                    }
+                }
+            };
+
+            // Native startup distributes disjoint rows. Browser startup runs off the UI thread.
+            #[cfg(not(target_arch = "wasm32"))]
+            std::thread::scope(|scope| {
+                let workers = std::thread::available_parallelism().map_or(1, usize::from);
+                let chunk = width.div_ceil(workers);
+                for (index, rows) in table.chunks_mut(chunk * width).enumerate() {
+                    scope.spawn(move || fill(index * chunk, rows));
+                }
+            });
+            #[cfg(target_arch = "wasm32")]
+            fill(0, &mut table);
+            table.into_boxed_slice()
+        });
+    }
+
+    fn row(&self, guess: usize) -> &[u8] {
+        let width = self.words.len();
+        let table = self.patterns.get().expect("feedback table initialized");
+        &table[guess * width..][..width]
+    }
+
+    pub fn pattern(&self, guess: usize, answer: usize) -> u8 {
+        self.row(guess)[self.columns[answer]]
+    }
+
+    // A surviving answer is legal in every descendant. If it distinguishes all
+    // answers, the optimal continuation has one direct hit and all others on turn two.
+    fn direct_split(&self, answers: &[usize]) -> Option<usize> {
+        if answers.len() > usize::from(GREEN) + 1 {
+            return None;
+        }
+        answers.iter().copied().find(|&word| {
+            let mut seen = [0u64; 4];
+            answers
+                .iter()
+                .all(|&answer| record_pattern(&mut seen, self.pattern(word, answer)) != 0)
+        })
+    }
+
+    fn pattern_count(&self, guess: usize, answers: &[usize]) -> usize {
+        let mut seen = [0u64; 4];
+        let mut count = 0;
+        let row = self.row(guess);
+        for &answer in answers {
+            count += record_pattern(&mut seen, row[self.columns[answer]]);
+        }
+        count
+    }
+}
+
+fn record_pattern(seen: &mut [u64; 4], pattern: u8) -> usize {
+    let slot = &mut seen[usize::from(pattern >> 6)];
+    let bit = 1u64 << (pattern & 63);
+    let new = usize::from(*slot & bit == 0);
+    *slot |= bit;
+    new
+}
+
+// Histories with the same candidate answers may still permit different probes.
+type Memo = HashMap<(Vec<usize>, Vec<usize>), usize>;
+
+struct Search<'a> {
+    dictionary: &'a Dictionary,
+    hard: bool,
+    memo: Memo,
+    direct_splits: HashMap<Vec<usize>, bool>,
+}
+
+impl Search<'_> {
+    // Full feedback determines this result entirely from the surviving answers.
+    // Histories with different legal probes can share the same result.
+    fn has_direct_split(&mut self, answers: &[usize]) -> bool {
+        if let Some(&split) = self.direct_splits.get(answers) {
+            return split;
+        }
+        let split = self.dictionary.direct_split(answers).is_some();
+        self.direct_splits.insert(answers.to_vec(), split);
+        split
+    }
+
+    fn branch_cost(&mut self, legal: &[usize], answers: &[usize], guess: usize) -> usize {
+        let d = self.dictionary;
+        // Every answer incurs the current guess. Only unsolved branches add future guesses.
+        let mut cost = answers.len();
+        let mut groups = HashMap::<u8, Vec<usize>>::new();
+        for &answer in answers {
+            let pattern = d.pattern(guess, answer);
+            if pattern != GREEN {
+                groups.entry(pattern).or_default().push(answer);
+            }
+        }
+
+        for (pattern, group) in groups {
+            let continuation = if group.len() == 1 {
+                1
+            } else if group.len() == 2 || (group.len() <= 12 && self.has_direct_split(&group)) {
+                2 * group.len() - 1
+            } else {
+                // The branch answers match the full pattern. Its probes only need the hints.
+                let next;
+                let legal = if self.hard {
+                    let hints = Hints::new(d.words[guess], pattern);
+                    next = legal
+                        .iter()
+                        .copied()
+                        .filter(|&word| hints.allows(d.words[word]))
+                        .collect::<Vec<_>>();
+                    &next
+                } else {
+                    legal
+                };
+                self.best_cost(legal, group)
+            };
+            cost += continuation;
+        }
+        cost
+    }
+
+    fn best_cost(&mut self, legal: &[usize], answers: Vec<usize>) -> usize {
+        // Regular-mode guesses are fixed for this entire search.
+        let key = (
+            if self.hard {
+                legal.to_vec()
+            } else {
+                Vec::new()
+            },
+            answers,
+        );
+        if let Some(&cost) = self.memo.get(&key) {
+            return cost;
+        }
+        let answers = &key.1;
+        let small = answers.len() <= 12;
+        if answers.len() == 3 {
+            return 6;
+        }
+
+        let mut maximum = 0;
+        let mut guesses = Vec::new();
+        for &guess in legal {
+            let patterns = self.dictionary.pattern_count(guess, answers);
+            if small && patterns == answers.len() {
+                let cost = 2 * answers.len();
+                self.memo.insert(key, cost);
+                return cost;
+            }
+            if patterns > maximum {
+                maximum = patterns;
+                guesses.clear();
+            }
+            if patterns == maximum {
+                guesses.push(guess);
+            }
+        }
+
+        // A perfect split needs one more turn per answer except a direct hit.
+        let best = if maximum == answers.len() {
+            let hit = guesses.iter().any(|g| answers.binary_search(g).is_ok());
+            2 * answers.len() - usize::from(hit)
+        } else if maximum + 1 == answers.len() {
+            // The only multi-answer bucket is a pair, which takes exactly three guesses in total.
+            let hit = guesses.iter().any(|g| answers.binary_search(g).is_ok());
+            2 * answers.len() + 1 - usize::from(hit)
+        } else {
+            guesses
+                .into_iter()
+                .map(|guess| self.branch_cost(legal, answers, guess))
+                .min()
+                .unwrap()
+        };
+        self.memo.insert(key, best);
+        best
+    }
+}
+
+struct Suggestion {
+    guess: usize,
+    patterns: usize,
+    total: usize,
+}
+
+impl Search<'_> {
+    fn ranked(&mut self, legal: &[usize], answers: &[usize], limit: usize) -> Vec<Suggestion> {
+        let mut candidates: Vec<_> = legal
+            .iter()
+            .map(|&guess| (guess, self.dictionary.pattern_count(guess, answers)))
+            .collect();
+        // Score the whole boundary tie before choosing the last displayed word.
+        let cutoff = if limit < candidates.len() {
+            candidates
+                .select_nth_unstable_by_key(limit - 1, |&(_, patterns)| Reverse(patterns))
+                .1
+                .1
+        } else {
+            0
+        };
+        let mut rows: Vec<_> = candidates
+            .into_iter()
+            .filter(|&(_, patterns)| patterns >= cutoff)
+            .map(|(guess, patterns)| Suggestion {
+                guess,
+                patterns,
+                total: if patterns == answers.len() || patterns + 1 == answers.len() {
+                    let hit = usize::from(answers.binary_search(&guess).is_ok());
+                    2 * answers.len() + (answers.len() - patterns) - hit
+                } else {
+                    self.branch_cost(legal, answers, guess)
+                },
+            })
+            .collect();
+        let key = |row: &Suggestion| (Reverse(row.patterns), row.total, row.guess);
+        if limit < rows.len() {
+            rows.select_nth_unstable_by_key(limit, key);
+            rows.truncate(limit);
+        }
+        rows.sort_unstable_by_key(key);
+        rows
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_letters_reserve_greens_and_award_leftmost_yellow() {
+        let (guess, pattern) = parse(".allee").unwrap();
+        assert_eq!(feedback(guess, *b"cigar"), pattern);
+        assert_eq!(feedback(*b"sheep", *b"wheel"), parse("sHEEp").unwrap().1);
+        assert_eq!(feedback(*b"esses", *b"cress"), parse(".e.sseS").unwrap().1);
+    }
+
+    #[test]
+    fn feedback_cache_shares_rows_and_preserves_all_patterns() {
+        let d = Dictionary::new(
+            words("array\ncivic\neerie\nsheep\nwheel"),
+            vec![false, true, false, true, true],
+        );
+        let other = d.clone();
+        d.prepare();
+        assert_eq!(d.patterns.get().unwrap().len(), 25);
+        assert!(Arc::ptr_eq(&d.patterns, &other.patterns));
+
+        std::thread::scope(|scope| {
+            for dictionary in [&d, &other] {
+                scope.spawn(move || {
+                    for (guess, &word) in dictionary.words.iter().enumerate() {
+                        for (answer, &target) in dictionary.words.iter().enumerate() {
+                            assert_eq!(dictionary.pattern(guess, answer), feedback(word, target));
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn hard_hints_allow_gray_letters_and_previously_yellow_slots() {
+        let hints = Hints::new(*b"slate", feedback(*b"slate", *b"crane"));
+        assert!(hints.allows(*b"scale"));
+        assert!(!hints.allows(*b"steel"));
+
+        let hints = Hints::new(*b"eerie", feedback(*b"eerie", *b"serve"));
+        assert!(hints.allows(*b"eerie"));
+        assert!(!hints.allows(*b"carve"));
+    }
+
+    #[test]
+    fn restricted_dp_totals_guesses_across_all_answers() {
+        // Every legal guess can peel only its own answer from this family.
+        let d = Dictionary::new(words("light\nmight\nnight\nright\nsight"), vec![true; 5]);
+        d.prepare();
+        let ids = [0, 1, 2, 3, 4];
+        let mut search = Search {
+            dictionary: &d,
+            hard: true,
+            memo: Memo::new(),
+            direct_splits: HashMap::new(),
+        };
+        let rows = search.ranked(&ids, &ids, ids.len());
+        assert_eq!(rows.len(), 5);
+        assert!(rows.iter().all(|row| row.total == 15 && row.patterns == 2));
+    }
+}

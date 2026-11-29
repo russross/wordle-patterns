@@ -1,4 +1,4 @@
-use super::{Dictionary, Pool, feedback, tail};
+use super::{Dictionary, Pool, tail};
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
 use std::thread;
@@ -8,7 +8,7 @@ fn signature(d: &Dictionary) -> u32 {
     let bytes = d.words.iter().flatten().copied().chain([b'|']).chain(
         d.words
             .iter()
-            .zip(&d.short)
+            .zip(d.short.iter())
             .filter(|&(_, is_short)| *is_short)
             .flat_map(|(word, _)| word.iter().copied()),
     );
@@ -17,35 +17,7 @@ fn signature(d: &Dictionary) -> u32 {
     })
 }
 
-fn precompute_feedback(d: &mut Dictionary) {
-    // All six offline jobs share one immutable matrix instead of repeating feedback work.
-    let width = d.words.len();
-    let mut patterns = vec![0; width * width];
-    let workers = thread::available_parallelism().map_or(1, NonZeroUsize::get);
-    let rows_per_worker = width.div_ceil(workers);
-    thread::scope(|scope| {
-        for (index, chunk) in patterns.chunks_mut(rows_per_worker * width).enumerate() {
-            let words = &d.words;
-            scope.spawn(move || {
-                for (offset, row) in chunk.chunks_mut(width).enumerate() {
-                    let guess = words[index * rows_per_worker + offset];
-                    for (cell, &answer) in row.iter_mut().zip(words) {
-                        *cell = feedback(guess, answer);
-                    }
-                }
-            });
-        }
-    });
-    d.patterns = Some(patterns);
-}
-
-pub(super) fn write(
-    d: &mut Dictionary,
-    effort: NonZeroUsize,
-    mut output: impl Write,
-) -> io::Result<()> {
-    precompute_feedback(d);
-    let d = &*d;
+pub fn write(d: &Dictionary, effort: NonZeroUsize, mut output: impl Write) -> io::Result<()> {
     let all: Vec<_> = (0..d.words.len()).collect();
     let short: Vec<_> = all.iter().copied().filter(|&word| d.short[word]).collect();
     let pools = [Pool::Mixed, Pool::Short, Pool::Long];

@@ -1,21 +1,20 @@
-import {hardHintFilter} from './solver.js';
-import {tailSuggestions} from './tail.js';
+import {loadSolver} from './solver.js';
 
-// Each job owns one worker. A new board or option selection cancels the old job.
-self.onmessage = ({data}) => {
-    const {pool, survivors} = data;
-    const short = survivors.filter(word => data.short.has(word));
-    // Recorded rows constrain hard-mode probes independently of answer survival.
-    let base = data.words;
-    if (data.hard) {
-        for (const {word, pattern} of data.clues) {
-            base = base.filter(hardHintFilter(word, pattern));
+let rows;
+loadSolver((row, preview, fallback) => {
+    if (preview) self.postMessage({fallback, row});
+    else rows.push(row);
+}, completed => self.postMessage({completed})).then(solver => {
+    solver.prepare();
+    // The page submits searches only after the lookup table is ready.
+    self.onmessage = ({data}) => {
+        try {
+            rows = [];
+            const fallback = solver.suggest(data);
+            self.postMessage({fallback, rows});
+        } catch {
+            self.postMessage({failed:true});
         }
-    }
-    const guesses = pool === 'short' ? base.filter(word => data.short.has(word)) : base;
-    const fallback = pool === 'mixed' && !short.length;
-    const answers = pool === 'long' || fallback ? survivors : short;
-    const rows = tailSuggestions(guesses, answers, data.hard, data.effort,
-        row => self.postMessage({fallback, row}));
-    self.postMessage({fallback, rows});
-};
+    };
+    self.postMessage({ready:true});
+}).catch(() => self.postMessage({failed:true, startup:true}));
