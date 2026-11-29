@@ -1,7 +1,7 @@
 // Only the persistent search worker builds the feedback table. Dictionary
 // storage stays fixed so JavaScript can copy its five-byte entries directly.
 use crate::{
-    Dictionary, Hints, Word, feedback,
+    Dictionary, Hints, LETTER_BITS, LetterScreen, Word, feedback,
     tail::{Choice, TailSearch},
 };
 use std::{cell::RefCell, num::NonZeroUsize, sync::LazyLock};
@@ -34,6 +34,30 @@ extern "C" fn pattern(packed: u32, answer: usize) -> u8 {
     feedback(guess, DICTIONARY.words[answer])
 }
 
+// The board has no feedback table. Pass the two mask halves as ordinary
+// JavaScript numbers and compute full feedback only for candidates that pass.
+#[unsafe(no_mangle)]
+extern "C" fn letter_screen(guess: usize, pattern: u8) -> u64 {
+    LetterScreen::new(DICTIONARY.words[guess], pattern).mask
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn matches_clue(
+    guess: usize,
+    pattern: u8,
+    answer: usize,
+    required: u32,
+    forbidden: u32,
+) -> bool {
+    let required = u64::from(required);
+    let screen = LetterScreen {
+        mask: required | (u64::from(forbidden) << LETTER_BITS),
+        required,
+    };
+    let d = &*DICTIONARY;
+    screen.matches(d.letters[answer]) && feedback(d.words[guess], d.words[answer]) == pattern
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn clue(id: usize, pattern: u8) {
     CLUES.with_borrow_mut(|rows| rows.push((id, pattern)));
@@ -53,10 +77,11 @@ extern "C" fn suggest(short_guesses: bool, long_answers: bool, hard: bool, effor
     CLUES.with_borrow_mut(|rows| {
         for (id, pattern) in rows.drain(..) {
             let guess = d.words[id];
-            answers.retain(|&i| d.pattern(id, i) == pattern);
+            let screen = LetterScreen::new(guess, pattern);
+            answers.retain(|&i| d.matches_clue(screen, id, pattern, i));
             if hard {
                 let hints = Hints::new(guess, pattern);
-                legal.retain(|&i| hints.allows(d.words[i]));
+                legal.retain(|&i| d.allows_guess(&hints, i));
             }
         }
     });

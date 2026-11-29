@@ -33,7 +33,49 @@ fn four_greens(pattern: u8) -> bool {
     PLACES.iter().any(|place| pattern == GREEN - 2 * place)
 }
 
+const LETTER_BITS: u32 = 26;
+
+fn letter_bit(letter: u8) -> u64 {
+    if letter.is_ascii_lowercase() {
+        1 << (letter - b'a')
+    } else {
+        0
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct LetterScreen {
+    mask: u64,
+    required: u64,
+}
+
+impl LetterScreen {
+    pub fn new(guess: Word, pattern: u8) -> Self {
+        let mut required = 0;
+        let mut gray = 0;
+        for (letter, place) in guess.into_iter().zip(PLACES) {
+            if (pattern / place).is_multiple_of(3) {
+                gray |= letter_bit(letter);
+            } else {
+                required |= letter_bit(letter);
+            }
+        }
+
+        // A gray duplicate may cap the count of a required letter.
+        let forbidden = gray & !required;
+        Self {
+            mask: required | (forbidden << LETTER_BITS),
+            required,
+        }
+    }
+
+    fn matches(self, letters: u64) -> bool {
+        self.mask & letters == self.required
+    }
+}
+
 pub struct Hints {
+    required: u64,
     greens: [u8; 5],
     yellows: Vec<u8>,
 }
@@ -42,14 +84,25 @@ impl Hints {
     pub fn new(guess: Word, pattern: u8) -> Self {
         let mut greens = [0; 5];
         let mut yellows = Vec::new();
+        let mut required = 0;
         for (i, place) in PLACES.into_iter().enumerate() {
             match pattern / place % 3 {
-                2 => greens[i] = guess[i],
-                1 => yellows.push(guess[i]),
+                2 => {
+                    greens[i] = guess[i];
+                    required |= letter_bit(guess[i]);
+                }
+                1 => {
+                    yellows.push(guess[i]);
+                    required |= letter_bit(guess[i]);
+                }
                 _ => {}
             }
         }
-        Self { greens, yellows }
+        Self {
+            required,
+            greens,
+            yellows,
+        }
     }
 
     pub fn allows(&self, mut word: Word) -> bool {
@@ -120,6 +173,7 @@ pub fn parse(row: &str) -> Option<(Word, u8)> {
 pub struct Dictionary {
     words: Arc<[Word]>,
     short: Arc<[bool]>,
+    letters: Arc<[u64]>,
     patterns: Arc<OnceLock<Box<[u8]>>>,
     columns: Arc<[usize]>,
 }
@@ -176,12 +230,37 @@ impl Dictionary {
                 column
             })
             .collect();
+        // Letter presence uses the same dictionary IDs as the words.
+        let letters = words
+            .iter()
+            .map(|word| {
+                let present = word
+                    .iter()
+                    .fold(0, |bits, &letter| bits | letter_bit(letter));
+                present | (present << LETTER_BITS)
+            })
+            .collect();
         Self {
             words: words.into(),
+            letters,
             short: short.into(),
             patterns: Arc::default(),
             columns,
         }
+    }
+
+    pub fn matches_clue(
+        &self,
+        screen: LetterScreen,
+        guess: usize,
+        pattern: u8,
+        answer: usize,
+    ) -> bool {
+        screen.matches(self.letters[answer]) && self.pattern(guess, answer) == pattern
+    }
+
+    pub fn allows_guess(&self, hints: &Hints, guess: usize) -> bool {
+        self.letters[guess] & hints.required == hints.required && hints.allows(self.words[guess])
     }
 
     pub fn start_word(&self, word: &str) -> Result<usize, String> {
@@ -340,7 +419,7 @@ impl Search<'_> {
                     next = legal
                         .iter()
                         .copied()
-                        .filter(|&word| hints.allows(d.words[word]))
+                        .filter(|&word| d.allows_guess(&hints, word))
                         .collect::<Vec<_>>();
                     &next
                 } else {
@@ -469,7 +548,22 @@ mod tests {
                 scope.spawn(move || {
                     for (guess, &word) in dictionary.words.iter().enumerate() {
                         for (answer, &target) in dictionary.words.iter().enumerate() {
-                            assert_eq!(dictionary.pattern(guess, answer), feedback(word, target));
+                            let actual = feedback(word, target);
+                            assert_eq!(dictionary.pattern(guess, answer), actual);
+
+                            // Include impossible patterns and gray duplicates.
+                            for pattern in 0..=GREEN {
+                                let screen = LetterScreen::new(word, pattern);
+                                let hints = Hints::new(word, pattern);
+                                assert_eq!(
+                                    dictionary.matches_clue(screen, guess, pattern, answer),
+                                    pattern == actual
+                                );
+                                assert_eq!(
+                                    dictionary.allows_guess(&hints, answer),
+                                    hints.allows(target)
+                                );
+                            }
                         }
                     }
                 });

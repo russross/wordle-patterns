@@ -4,7 +4,7 @@ import {compareHistograms, DEFAULT_EFFORT} from './tail.js';
 const $ = id => document.getElementById(id);
 const colors = ['gray', 'yellow', 'green'];
 const history = [];
-let words = [], short = new Set(), feedback;
+let words = [], short = new Set(), feedback, filterAnswers;
 let draft = '', tiles = [], masks = [];
 let worker, activeSearch, nextSearch;
 let tableReady = false;
@@ -93,7 +93,7 @@ function edit(key) {
         }
         // Any long-list probe can be recorded. Its full feedback must leave an answer.
         const pattern = tiles.reduce((p, value, i) => p + places[i] * value, 0);
-        const remaining = survivors().filter(w => feedback(draft, w) === pattern);
+        const remaining = filterAnswers(draft, pattern, survivors());
         if (!remaining.length) { $('hint').textContent = 'These colors leave no possible answer. Check the tiles.'; return; }
         history.push({word:draft, tiles, pattern, remaining, shortCount:remaining.filter(w => short.has(w)).length});
         clearDraft();
@@ -358,6 +358,6 @@ worker = startWorker();
 const [solver, cache] = await Promise.all([loadSolver(),
     fetch('opening.json', {signal:AbortSignal.timeout(5000)})
         .then(r => r.ok ? r.json() : null).catch(() => null)]);
-({words, short, feedback} = solver);
+({words, short, feedback, filterAnswers} = solver);
 if (cache?.algorithm === 'tail-v1' && cache.signature === dictionarySignature(words, [...short])) openings = cache.modes;
 updateBoard();

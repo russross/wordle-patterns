@@ -238,7 +238,7 @@ impl<'a> TailSearch<'a> {
                     next = legal
                         .iter()
                         .copied()
-                        .filter(|&word| hints.allows(d.words[word]))
+                        .filter(|&word| d.allows_guess(&hints, word))
                         .collect::<Vec<_>>();
                     &next
                 } else {

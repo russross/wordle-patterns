@@ -23,11 +23,18 @@ export async function loadSolver(onRow, onBuildProgress = () => {}) {
         }
         return wasm.pattern(packed, ids.get(answer));
     }
+    function filterAnswers(guess, pattern, answers) {
+        const id = ids.get(guess);
+        const mask = wasm.letter_screen(id, pattern);
+        const required = Number(mask & 0x3ffffffn);
+        const forbidden = Number(mask >> 26n);
+        return answers.filter(word => wasm.matches_clue(id, pattern, ids.get(word), required, forbidden));
+    }
     function suggest({clues, pool, hard, effort}) {
         for (const {word, pattern} of clues) wasm.clue(ids.get(word), pattern);
         return Boolean(wasm.suggest(pool === 'short', pool === 'long', hard, effort));
     }
-    return {words, short, feedback, suggest, prepare:wasm.prepare};
+    return {words, short, feedback, filterAnswers, suggest, prepare:wasm.prepare};
 }
 
 export const places = [81, 27, 9, 3, 1];

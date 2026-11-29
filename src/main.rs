@@ -1,6 +1,8 @@
 mod cli;
 use std::io::{self, BufRead, IsTerminal, Write};
-use wordle_patterns::{Dictionary, GREEN, Hints, PLACES, Pool, Word, openings, parse, tail};
+use wordle_patterns::{
+    Dictionary, GREEN, Hints, LetterScreen, PLACES, Pool, Word, openings, parse, tail,
+};
 struct Turn {
     row: String,
     pattern: u8,
@@ -229,11 +231,12 @@ fn run() -> Result<(), String> {
                 // A recorded probe may be outside the suggestion pool. Its feedback
                 // still has to leave a possible answer in the long dictionary.
                 let prior = history.last();
+                let screen = LetterScreen::new(word, pattern);
                 let answers: Vec<_> = prior
                     .map_or(&all, |turn| &turn.answers)
                     .iter()
                     .copied()
-                    .filter(|&w| d.pattern(guess, w) == pattern)
+                    .filter(|&w| d.matches_clue(screen, guess, pattern, w))
                     .collect();
                 if answers.is_empty() {
                     println!("Feedback leaves no possible word. Re-enter this row.");
@@ -244,7 +247,7 @@ fn run() -> Result<(), String> {
                     .map_or(&all, |turn| &turn.hard_guesses)
                     .iter()
                     .copied()
-                    .filter(|&w| hints.allows(d.words()[w]))
+                    .filter(|&w| d.allows_guess(&hints, w))
                     .collect();
                 let short_count = answers.iter().filter(|&&w| d.short()[w]).count();
                 start = None;
