@@ -1,4 +1,5 @@
 import {colorMasks, dictionarySignature, feedback, places} from './solver.js';
+import {DEFAULT_EFFORT} from './tail.js';
 
 const $ = id => document.getElementById(id);
 const colors = ['gray', 'yellow', 'green'];
@@ -110,37 +111,49 @@ function refreshDraft() {
     render();
 }
 
-function addTable({fallback, rows}) {
-    const table = element('table');
+function showSuggestion({fallback, result}) {
+    const reports = $('reports');
     if (fallback) {
-        table.append(element('caption', 'Mixed · shortlist exhausted, scoring long list'));
+        reports.append(element('p', 'Mixed · shortlist exhausted, scoring long list', 'fallback'));
     }
-    const head = table.createTHead().insertRow();
-    for (const label of ['Word (* short list)','Patterns','Mean guesses']) head.append(element('th',label));
-    const body = table.createTBody();
-    for (const {word, patterns, mean} of rows) {
-        const row = body.insertRow();
-        const label = (short.has(word) ? '*' : '') + word.toUpperCase();
-        const button = element('button',label,'suggestion');
-        button.setAttribute('aria-label','Use ' + word.toUpperCase() + ' as next guess');
-        row.insertCell().append(button);
-        row.insertCell().textContent = patterns;
-        row.insertCell().textContent = mean.toFixed(3);
+    if (!result) {
+        reports.append(element('p', 'No short-list answers remain.', 'message'));
+        return;
+    }
 
-        // The whole row is a tap target. The word button also supports keyboard activation.
-        row.onclick = () => {
-            draft = word;
-            tiles = new Array(word.length).fill(0);
-            refreshDraft();
-            $('board').focus({preventScroll:true});
-        };
+    const {word, counts} = result;
+    const label = (short.has(word) ? '*' : '') + word.toUpperCase();
+    const button = element('button', label, 'suggestion');
+    button.setAttribute('aria-label', 'Use ' + word.toUpperCase() + ' as next guess');
+    button.onclick = () => {
+        draft = word;
+        tiles = new Array(word.length).fill(0);
+        refreshDraft();
+        $('board').focus({preventScroll:true});
+    };
+
+    const mean = history.length + counts.reduce((sum, n, i) => sum + n * (i + 1), 0) /
+        counts.reduce((sum, n) => sum + n, 0);
+    const summary = element('div', '', 'suggestion-summary');
+    summary.append(button, element('span', mean.toFixed(3) + ' mean total turns'));
+    reports.append(summary);
+
+    // The planner counts from the next guess. The displayed histogram includes recorded turns.
+    const table = element('table');
+    table.setAttribute('aria-label', 'Predicted game lengths');
+    const turns = table.createTHead().insertRow();
+    const totals = table.createTBody().insertRow();
+    const rowLabel = element('th', 'Answers');
+    rowLabel.scope = 'row';
+    turns.append(element('th', 'Turns'));
+    totals.append(rowLabel);
+    for (const [i, count] of counts.entries()) {
+        const heading = element('th', String(history.length + i + 1));
+        heading.scope = 'col';
+        turns.append(heading);
+        totals.insertCell().textContent = format.format(count);
     }
-    if (!rows.length) {
-        const cell = body.insertRow().insertCell();
-        cell.colSpan = 3;
-        cell.textContent = 'No short-list answers remain.';
-    }
-    $('reports').append(table);
+    reports.append(table);
 }
 
 function refresh() {
@@ -156,9 +169,10 @@ function refresh() {
     }
     const pool = $('pool').value;
     const hard = $('hard').checked;
-    const opening = openings?.[pool]?.[hard ? 'hard' : 'normal'];
-    if (!history.length && opening?.length) {
-        addTable({rows:opening});
+    const effort = Number($('effort').value);
+    const opening = openings?.[pool]?.[hard ? 'hard' : 'normal']?.[effort];
+    if (!history.length && opening) {
+        showSuggestion({result:opening});
         return;
     }
     const loading = element('p','Calculating suggestions…','message');
@@ -167,7 +181,7 @@ function refresh() {
     worker = job;
     job.onmessage = ({data}) => {
         if (worker !== job) return;
-        addTable(data);
+        showSuggestion(data);
         loading.remove();
         job.terminate();
         worker = undefined;
@@ -182,7 +196,7 @@ function refresh() {
         worker = undefined;
     };
     const clues = history.map(({word, pattern}) => ({word, pattern}));
-    job.postMessage({words,short,survivors:survivors(),clues,pool,hard});
+    job.postMessage({words,short,survivors:survivors(),clues,pool,hard,effort});
 }
 
 function updateBoard() {
@@ -220,7 +234,11 @@ document.addEventListener('keydown', event => {
         edit(event.key.length === 1 ? event.key.toLowerCase() : event.key);
     }
 });
-$('pool').onchange = $('hard').onchange = () => refresh();
+for (let effort = 1; effort <= 32; effort++) {
+    $('effort').append(new Option(String(effort), String(effort), effort === DEFAULT_EFFORT));
+}
+$('effort').value = String(DEFAULT_EFFORT);
+$('pool').onchange = $('hard').onchange = $('effort').onchange = () => refresh();
 $('reset').onclick = () => { history.length = 0; clearDraft(); updateBoard(); };
 async function load(name) {
     const response = await fetch(name);
@@ -233,7 +251,7 @@ try {
     words = lists[0];
     short = new Set(lists[1]);
     // Only reuse the bundled opening when both dictionaries match its inputs.
-    if (lists[2]?.signature === dictionarySignature(words, lists[1])) openings = lists[2].modes;
+    if (lists[2]?.algorithm === 'tail-v1' && lists[2].signature === dictionarySignature(words, lists[1])) openings = lists[2].modes;
     updateBoard();
 } catch {
     $('status').textContent = 'Offline';

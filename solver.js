@@ -141,21 +141,6 @@ export function createRanker(patternFor, narrowGuesses) {
     };
 }
 
-export function rankGuesses(guesses, answers, patternFor, narrowGuesses) {
-    return createRanker(patternFor, narrowGuesses)(guesses, answers, 20);
-}
-
-export function suggestions(guesses, answers, hard) {
-    const ids = new Map(guesses.map((word, index) => [word, index]));
-    const rows = rankGuesses([...ids.values()], answers.map(word => ids.get(word)),
-        (guess, answer) => feedback(guesses[guess], guesses[answer]),
-        hard ? (legal, guess, pattern) => {
-            const allows = hardHintFilter(guesses[guess], pattern);
-            return legal.filter(id => allows(guesses[id]));
-        } : null);
-    return rows.map(({id, patterns, mean}) => ({word: guesses[id], patterns, mean}));
-}
-
 export function dictionarySignature(words, short) {
     let signature = 2166136261;
     for (const c of words.join('') + '|' + short.join('')) {

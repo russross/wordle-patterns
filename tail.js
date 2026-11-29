@@ -8,7 +8,9 @@ function compare(left, right) {
     return 0;
 }
 
-export function tailSuggestion(words, answers, hard, {shortlist = 4, exhaustiveGuessesBelow = 128}) {
+export const DEFAULT_EFFORT = 12;
+
+export function tailSuggestion(words, answers, hard, effort = DEFAULT_EFFORT) {
     if (!answers.length) return null;
     const ids = new Map(words.map((word, i) => [word, i]));
     const patternFor = (guess, answer) => feedback(words[guess], words[answer]);
@@ -24,28 +26,16 @@ export function tailSuggestion(words, answers, hard, {shortlist = 4, exhaustiveG
         const key = targets.join(',') + (narrow ? '/' + legal.join(',') : '');
         if (memo.has(key)) return memo.get(key);
 
-        const exhaustive = legal.length < exhaustiveGuessesBelow;
-        if (exhaustive) {
-            // A direct hit that separates every other answer reaches the absolute lower bound.
-            const id = targets.find(guess =>
-                new Set(targets.map(answer => patternFor(guess, answer))).size === targets.length);
-            if (id !== undefined) {
-                const result = {id, counts: [1, targets.length - 1]};
-                memo.set(key, result);
-                return result;
-            }
-        }
-
-        const guesses = exhaustive ? legal : rank(legal, targets, shortlist).map(row => row.id);
+        const guesses = rank(legal, targets, effort);
         let best;
-        for (const guess of guesses) {
+        for (const {id: guess, patterns} of guesses) {
+            if (patterns === 1) continue;
             const groups = new Map();
             for (const answer of targets) {
                 const pattern = patternFor(guess, answer);
                 if (!groups.has(pattern)) groups.set(pattern, []);
                 groups.get(pattern).push(answer);
             }
-            if (groups.size === 1) continue;
             const counts = [groups.get(242)?.length ?? 0];
             groups.delete(242);
             const branches = [...groups].sort(([p, a], [q, b]) => b.length - a.length || p - q);

@@ -11,6 +11,7 @@
 <header>
 <select id="pool" aria-label="Recommendation dictionary"><option value="mixed">Mixed dictionary</option><option value="short">Short dictionary</option><option value="long">Long dictionary</option></select>
 <label class="toggle"><input id="hard" type="checkbox" checked> Hard mode</label>
+<label class="effort">Effort <select id="effort"></select></label>
 <button id="reset">Start over</button>
 <output id="status">Loading</output>
 <button id="help-button" aria-label="Help" aria-haspopup="dialog" aria-controls="help">?</button>
@@ -40,8 +41,8 @@
 <p><strong>Hard mode</strong> keeps green letters in place and requires the revealed copies of yellow letters. Gray letters and previously yellow positions can be reused. Switch it off to allow any guess in the selected guess list. Possible answers always have to match every recorded clue. You can change either setting mid-game and enter any long-list guess whose feedback fits the board.</p>
 
 <h2>Read the suggestions</h2>
-<p>An <strong>*</strong> marks a short-list word. <strong>Patterns</strong> counts the different color patterns a guess could produce across the remaining possible answers (a heuristic: more patterns is usually better). The table shows up to 20 guesses, with the highest pattern counts first.</p>
-<p><strong>Mean guesses</strong> breaks ties. It counts the suggested guess plus the average number of further guesses needed to solve, weighting each possible answer equally and choosing maximum-pattern guesses on later turns. Lower is better. The calculation includes paths that go past turn six.</p>
+<p><strong>Effort</strong> sets how many guesses to consider at each step. The default is 12. Effort 1 follows the guess with the most feedback patterns, using mean guesses to break ties. Higher effort considers more guesses and minimizes the number of longest games first.</p>
+<p>An <strong>*</strong> marks a short-list word. The table shows how many remaining answers are predicted to take each number of total turns, including guesses already made and any solves beyond six.</p>
 </div>
 </dialog>
 </body>
