@@ -1,4 +1,4 @@
-use super::{Dictionary, GREEN, Hints, Memo, Search};
+use super::{Dictionary, GREEN, Hints, Memo, Search, four_greens};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -138,26 +138,6 @@ impl<'a> TailSearch<'a> {
             return choice.clone();
         }
 
-        // The caller already checked answer probes. A perfect split by any other
-        // legal guess solves every answer on the following turn.
-        let d = self.ranker.dictionary;
-        let perfect = (answers.len() <= 12)
-            .then(|| {
-                legal
-                    .iter()
-                    .copied()
-                    .find(|&word| d.pattern_count(word, answers) == answers.len())
-            })
-            .flatten();
-        if let Some(guess) = perfect {
-            let choice = Choice {
-                guess,
-                counts: vec![0, answers.len()],
-            };
-            self.memo(baseline).insert(key, choice.clone());
-            return choice;
-        }
-
         let width = if baseline { 1 } else { self.shortlist.get() };
         let guesses = self.ranker.ranked(legal, answers, width);
         let mut best: Option<Choice> = None;
@@ -229,11 +209,25 @@ impl<'a> TailSearch<'a> {
                 .push(answer);
         }
         let mut counts = vec![groups.remove(&GREEN).map_or(0, |group| group.len())];
+        // One answer from each bucket is solved next turn. Pairs contribute one later solve.
+        if groups.values().all(|group| group.len() <= 2) {
+            let pairs = answers.len() - counts[0] - groups.len();
+            if !groups.is_empty() {
+                counts.push(groups.len());
+            }
+            if pairs > 0 {
+                counts.push(pairs);
+            }
+            return Some(counts);
+        }
         let mut groups: Vec<_> = groups.into_iter().collect();
         groups.sort_unstable_by_key(|(pattern, group)| (std::cmp::Reverse(group.len()), *pattern));
         for (pattern, group) in groups {
             if group.len() == 1 {
                 add(&mut counts, &[1]);
+            } else if self.ranker.hard && four_greens(pattern) {
+                // Each successive answer guess solves exactly one word in this bucket.
+                add(&mut counts, &vec![1; group.len()]);
             } else if group.len() == 2 || self.ranker.has_direct_split(&group) {
                 // A perfect answer probe fixes the histogram before hard-mode filtering.
                 add(&mut counts, &[1, group.len() - 1]);

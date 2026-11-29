@@ -27,6 +27,12 @@ pub type Word = [u8; 5];
 pub const GREEN: u8 = 242;
 pub const PLACES: [u8; 5] = [81, 27, 9, 3, 1];
 
+// A reachable four-green pattern has one gray tile. The unmatched letter
+// cannot be yellow because the four greens already consumed their copies.
+fn four_greens(pattern: u8) -> bool {
+    PLACES.iter().any(|place| pattern == GREEN - 2 * place)
+}
+
 pub struct Hints {
     greens: [u8; 5],
     yellows: Vec<u8>,
@@ -309,9 +315,21 @@ impl Search<'_> {
             }
         }
 
+        // Each unsolved bucket needs one next-turn solve, and each pair one later solve.
+        if groups.values().all(|group| group.len() <= 2) {
+            return cost
+                + groups
+                    .values()
+                    .map(|group| 2 * group.len() - 1)
+                    .sum::<usize>();
+        }
+
         for (pattern, group) in groups {
             let continuation = if group.len() == 1 {
                 1
+            } else if self.hard && four_greens(pattern) {
+                // Four greens force every future legal guess to test a single answer.
+                group.len() * (group.len() + 1) / 2
             } else if group.len() == 2 || (group.len() <= 12 && self.has_direct_split(&group)) {
                 2 * group.len() - 1
             } else {
@@ -349,20 +367,10 @@ impl Search<'_> {
             return cost;
         }
         let answers = &key.1;
-        let small = answers.len() <= 12;
-        if answers.len() == 3 {
-            return 6;
-        }
-
         let mut maximum = 0;
         let mut guesses = Vec::new();
         for &guess in legal {
             let patterns = self.dictionary.pattern_count(guess, answers);
-            if small && patterns == answers.len() {
-                let cost = 2 * answers.len();
-                self.memo.insert(key, cost);
-                return cost;
-            }
             if patterns > maximum {
                 maximum = patterns;
                 guesses.clear();
@@ -372,14 +380,10 @@ impl Search<'_> {
             }
         }
 
-        // A perfect split needs one more turn per answer except a direct hit.
-        let best = if maximum == answers.len() {
+        // With at most one collision, every unsolved bucket is a singleton or a pair.
+        let best = if answers.len() - maximum <= 1 {
             let hit = guesses.iter().any(|g| answers.binary_search(g).is_ok());
-            2 * answers.len() - usize::from(hit)
-        } else if maximum + 1 == answers.len() {
-            // The only multi-answer bucket is a pair, which takes exactly three guesses in total.
-            let hit = guesses.iter().any(|g| answers.binary_search(g).is_ok());
-            2 * answers.len() + 1 - usize::from(hit)
+            2 * answers.len() + (answers.len() - maximum) - usize::from(hit)
         } else {
             guesses
                 .into_iter()
