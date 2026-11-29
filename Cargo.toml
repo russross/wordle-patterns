@@ -7,4 +7,6 @@ edition = "2024"
 crate-type = ["rlib", "cdylib"]
 
 [profile.release]
-debug = true
+lto = true
+opt-level = 3
+codegen-units = 1

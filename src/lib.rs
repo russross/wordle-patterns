@@ -284,35 +284,101 @@ impl Dictionary {
     fn prepare_with_progress(&self, progress: fn(usize)) {
         self.patterns.get_or_init(|| {
             let width = self.words.len();
-            let mut answers = vec![[0; 5]; width];
-            for (&word, &column) in self.words.iter().zip(self.columns.iter()) {
-                answers[column] = word;
+            // Keep answer words and presence masks together in table column order.
+            let mut answers = vec![([0; 5], 0); width];
+            for ((&word, &letters), &column) in self
+                .words
+                .iter()
+                .zip(self.letters.iter())
+                .zip(self.columns.iter())
+            {
+                answers[column] = (word, letters as u32);
             }
             let mut table = vec![0; width * width];
-            let fill = |first: usize, rows: &mut [u8]| {
-                for (index, row) in rows.chunks_exact_mut(width).enumerate() {
-                    let guess = self.words[first + index];
-                    for (cell, &answer) in row.iter_mut().zip(&answers) {
-                        *cell = feedback(guess, answer);
+            for (guess_id, row) in table.chunks_exact_mut(width).enumerate() {
+                let guess = self.words[guess_id];
+                if (self.letters[guess_id] as u32 & ((1 << LETTER_BITS) - 1)).count_ones() == 5 {
+                    // Each letter is tested once, so a green cannot consume
+                    // a copy needed by any other position in the guess.
+                    let bits = guess.map(|letter| letter_bit(letter) as u32);
+                    for (cell, &(answer, present)) in row.iter_mut().zip(&answers) {
+                        let mut pattern = 0;
+                        for i in 0..5 {
+                            let tile =
+                                u8::from(present & bits[i] != 0) + u8::from(guess[i] == answer[i]);
+                            pattern = pattern * 3 + tile;
+                        }
+                        *cell = pattern;
                     }
-                    let completed = first + index + 1;
-                    if completed.is_multiple_of(100) {
-                        progress(completed);
+                } else {
+                    let bits = guess.map(|letter| letter_bit(letter) as u32);
+                    let mut seen = 0;
+                    let mut repeated = 0;
+                    for bit in bits {
+                        repeated |= seen & bit;
+                        seen |= bit;
+                    }
+                    // A five-letter guess can repeat at most two distinct letters.
+                    // Give those positions zero weight in the singleton calculation.
+                    let mut singleton_weights = PLACES;
+                    let mut groups = [(0, 0, [0; 32]); 2];
+                    let mut group_count = 0;
+                    while repeated != 0 {
+                        let bit = 1 << repeated.trailing_zeros();
+                        repeated ^= bit;
+                        let mut positions = 0u8;
+                        for i in 0..5 {
+                            if bits[i] == bit {
+                                positions |= 1 << i;
+                                singleton_weights[i] = 0;
+                            }
+                        }
+                        // Index by the five answer positions containing this letter.
+                        // Greens reserve their copies before yellows consume the rest.
+                        let patterns = std::array::from_fn(|matches| {
+                            let matches = matches as u8;
+                            let greens = positions & matches;
+                            let mut copies = (matches & !greens).count_ones();
+                            let mut pattern = 0;
+                            for (i, place) in PLACES.into_iter().enumerate() {
+                                if greens & (1 << i) != 0 {
+                                    pattern += 2 * place;
+                                } else if copies > 0 && positions & (1 << i) != 0 {
+                                    pattern += place;
+                                    copies -= 1;
+                                }
+                            }
+                            pattern
+                        });
+                        groups[group_count] =
+                            (guess[positions.trailing_zeros() as usize], bit, patterns);
+                        group_count += 1;
+                    }
+                    // Add the singleton tiles and the independent contributions
+                    // of any repeated letters that actually occur in the answer.
+                    for (cell, &(answer, present)) in row.iter_mut().zip(&answers) {
+                        let mut pattern = 0;
+                        for i in 0..5 {
+                            let tile =
+                                u8::from(present & bits[i] != 0) + u8::from(guess[i] == answer[i]);
+                            pattern += tile * singleton_weights[i];
+                        }
+                        for &(letter, bit, ref patterns) in &groups[..group_count] {
+                            if present & bit != 0 {
+                                let matches = (0..5).fold(0, |mask, i| {
+                                    mask | (usize::from(answer[i] == letter) << i)
+                                });
+                                pattern += patterns[matches];
+                            }
+                        }
+                        *cell = pattern;
                     }
                 }
-            };
-
-            // Native startup distributes disjoint rows. Browser startup runs off the UI thread.
-            #[cfg(not(target_arch = "wasm32"))]
-            std::thread::scope(|scope| {
-                let workers = std::thread::available_parallelism().map_or(1, usize::from);
-                let chunk = width.div_ceil(workers);
-                for (index, rows) in table.chunks_mut(chunk * width).enumerate() {
-                    scope.spawn(move || fill(index * chunk, rows));
+                let completed = guess_id + 1;
+                if completed.is_multiple_of(100) {
+                    progress(completed);
                 }
-            });
-            #[cfg(target_arch = "wasm32")]
-            fill(0, &mut table);
+            }
             table.into_boxed_slice()
         });
     }
@@ -535,12 +601,12 @@ mod tests {
     #[test]
     fn feedback_cache_shares_rows_and_preserves_all_patterns() {
         let d = Dictionary::new(
-            words("array\ncivic\neerie\nsheep\nwheel"),
-            vec![false, true, false, true, true],
+            words("array\ncivic\neerie\nslate\nsheep\nwheel\nsells"),
+            vec![false, true, false, false, true, true, false],
         );
         let other = d.clone();
         d.prepare();
-        assert_eq!(d.patterns.get().unwrap().len(), 25);
+        assert_eq!(d.patterns.get().unwrap().len(), 49);
         assert!(Arc::ptr_eq(&d.patterns, &other.patterns));
 
         std::thread::scope(|scope| {
