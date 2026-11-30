@@ -13,7 +13,6 @@ const hint = $('hint');
 const settings = $('solver-settings');
 const {pool, mode, effort} = settings.elements;
 let interrupted = false;
-let pendingResume;
 let cancelTimeout;
 const statusArea = $('search-status');
 let openings;
@@ -297,7 +296,7 @@ function settle() {
 function workerFailed() {
     clearCancelTimeout();
     worker?.terminate();
-    worker = activeSearch = nextSearch = pendingResume = undefined;
+    worker = activeSearch = nextSearch = undefined;
     tableReady = false;
     showStatus('Could not load or run the suggestion worker.', statusButton('Retry', refresh));
 }
@@ -330,7 +329,8 @@ function startWorker() {
             }
             if (data.candidates) activeSearch.receive(data);
             meter.value = data.percent;
-            resumeAfterPaint();
+            // The page can paint after this handler returns while the worker continues.
+            job.postMessage({resume:true});
         } else {
             activeSearch.receive?.(data);
             if (!data.row) {
@@ -344,28 +344,6 @@ function startWorker() {
     };
 }
 
-// A visible page paints the meter before the posted task resumes the worker.
-// Hidden pages can continue immediately because animation frames may be suspended.
-const painted = new MessageChannel();
-let frameTicket = 0;
-function continueWorker() {
-    if (pendingResume === undefined) return;
-    pendingResume = undefined;
-    worker.postMessage(activeSearch.receive ? {resume:true} : {cancel:true});
-}
-painted.port1.onmessage = ({data}) => {
-    if (pendingResume === data) continueWorker();
-};
-document.addEventListener('visibilitychange', () => {
-    if (document.hidden) continueWorker();
-});
-function resumeAfterPaint() {
-    const ticket = ++frameTicket;
-    pendingResume = ticket;
-    if (document.hidden) continueWorker();
-    else requestAnimationFrame(() => painted.port2.postMessage(ticket));
-}
-
 function cancelSearch(explicit) {
     interrupted = explicit;
     activeSearch.receive = undefined;
@@ -374,7 +352,7 @@ function cancelSearch(explicit) {
         if (activeSearch !== search) return;
         clearCancelTimeout();
         worker.terminate();
-        activeSearch = pendingResume = undefined;
+        activeSearch = undefined;
         startWorker();
     }
 
@@ -382,7 +360,6 @@ function cancelSearch(explicit) {
     if (explicit) clearCancelTimeout();
     else cancelTimeout ??= setTimeout(forceStop, 3000);
     showStatus(explicit ? 'Canceling search…' : 'Canceling previous search…');
-    continueWorker();
 }
 
 // Check the selected list before passing cached rows to the table renderer.
