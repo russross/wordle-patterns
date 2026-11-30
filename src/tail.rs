@@ -12,7 +12,7 @@ pub struct Choice {
     pub counts: Vec<usize>,
 }
 
-type Board = (Vec<usize>, Vec<usize>);
+type Board = (Option<Vec<usize>>, Vec<usize>);
 const DISPLAY_TARGET: usize = 20;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -27,6 +27,7 @@ pub struct TailSearch<'a> {
     mode: Mode,
     shortlist: NonZeroUsize,
     memo: HashMap<Board, Choice>,
+    legal_scratch: Vec<usize>,
 }
 
 impl<'a> TailSearch<'a> {
@@ -36,7 +37,33 @@ impl<'a> TailSearch<'a> {
             mode,
             shortlist,
             memo: HashMap::new(),
+            legal_scratch: Vec::new(),
         }
+    }
+
+    fn legal_after(&mut self, legal: &Legal, guess: usize, pattern: u8) -> Legal {
+        // Reuse the filter's temporary storage. The child owns a separate
+        // slice so its parent and siblings can retain their legal pools.
+        let scratch = &mut self.legal_scratch;
+        let d = self.dictionary;
+        match self.mode {
+            Mode::Normal => return legal.clone(),
+            Mode::Hard => {
+                let hints = Hints::new(d.words[guess], pattern);
+                scratch.extend(legal.iter().copied().filter(|&w| d.allows_guess(&hints, w)));
+            }
+            Mode::Strict => {
+                scratch.extend(
+                    legal
+                        .iter()
+                        .copied()
+                        .filter(|&word| d.pattern(guess, word) == pattern),
+                );
+            }
+        }
+        let child = Rc::from(scratch.as_slice());
+        scratch.clear();
+        child
     }
 
     pub fn start(&mut self, legal: &[usize], answers: &[usize], guess: usize) -> Choice {
@@ -235,23 +262,45 @@ impl Walk {
         share: Option<Share>,
     ) {
         let d = search.dictionary;
-        let mut groups = HashMap::<u8, Vec<usize>>::new();
+        let row = d.row(guess);
+        let mut sizes = [0usize; GREEN as usize + 1];
         for &answer in answers {
-            groups
-                .entry(d.pattern(guess, answer))
-                .or_default()
-                .push(answer);
+            sizes[usize::from(row[d.columns[answer]])] += 1;
         }
-        let mut counts = vec![groups.remove(&GREEN).map_or(0, |group| group.len())];
-        if groups.values().all(|group| group.len() == 1) {
-            if !groups.is_empty() {
-                counts.push(groups.len());
+
+        let mut counts = vec![sizes[usize::from(GREEN)]];
+        let unsolved = &sizes[..usize::from(GREEN)];
+        if unsolved.iter().all(|&size| size <= 1) {
+            let remaining = answers.len() - counts[0];
+            if remaining != 0 {
+                counts.push(remaining);
             }
             self.result = Some(counts);
             return;
         }
-        let mut groups: Vec<_> = groups.into_iter().collect();
-        groups.sort_unstable_by_key(|(pattern, group)| (std::cmp::Reverse(group.len()), *pattern));
+
+        // Singleton groups need no answer list. Keep their place in the
+        // traversal so they retain the same share of the progress display.
+        let mut groups = Vec::new();
+        let mut indices = [0; GREEN as usize];
+        for (pattern, &size) in unsolved.iter().enumerate() {
+            if size != 0 {
+                indices[pattern] = groups.len();
+                groups.push((
+                    pattern as u8,
+                    Vec::with_capacity(if size > 1 { size } else { 0 }),
+                ));
+            }
+        }
+        for &answer in answers {
+            let pattern = usize::from(row[d.columns[answer]]);
+            if pattern != usize::from(GREEN) && sizes[pattern] > 1 {
+                groups[indices[pattern]].1.push(answer);
+            }
+        }
+        groups.sort_unstable_by_key(|(pattern, group)| {
+            (std::cmp::Reverse(group.len().max(1)), *pattern)
+        });
         self.stack.push(Frame::Groups {
             legal,
             guess,
@@ -270,14 +319,11 @@ impl Walk {
         answers: Vec<usize>,
         share: Option<Share>,
     ) {
-        let key = (
-            if search.mode != Mode::Normal {
-                legal.to_vec()
-            } else {
-                Vec::new()
-            },
-            answers,
-        );
+        // Normal uses a fixed legal pool within this search. Strict can
+        // reconstruct its legal pool from the key when it equals the answers.
+        let store_legal = search.mode != Mode::Normal
+            && (search.mode != Mode::Strict || legal.as_ref() != answers.as_slice());
+        let key = (store_legal.then(|| legal.to_vec()), answers);
         if let Some(choice) = search.memo.get(&key) {
             self.result = Some(choice.counts.clone());
             return;
@@ -357,30 +403,23 @@ impl Walk {
                     return true;
                 };
                 let child = share.map(|s| s.child(*n - groups.len() - 1, *n));
-                if group.len() == 1 {
+                if group.is_empty() {
                     add(counts, &[1]);
                 } else if search.mode != Mode::Normal && four_greens(pattern) {
                     add(counts, &vec![1; group.len()]);
+                } else if let [first, second] = group.as_slice()
+                    && first != second
+                    && child.is_none_or(|s| !s.watched())
+                    && legal.binary_search(first).is_ok()
+                    && legal.binary_search(second).is_ok()
+                {
+                    // Either answer gives the best possible histogram and
+                    // outranks a probe with two unsolved singleton outcomes.
+                    add(counts, &[1, 1]);
                 } else {
-                    let d = search.dictionary;
                     // Filter the guess pool separately from the scored answer group.
                     // In Mixed + Strict, a long-list guess can still match the feedback.
-                    let next = match search.mode {
-                        Mode::Normal => legal.clone(),
-                        Mode::Hard => {
-                            let hints = Hints::new(d.words[*guess], pattern);
-                            legal
-                                .iter()
-                                .copied()
-                                .filter(|&w| d.allows_guess(&hints, w))
-                                .collect()
-                        }
-                        Mode::Strict => legal
-                            .iter()
-                            .copied()
-                            .filter(|&word| d.pattern(*guess, word) == pattern)
-                            .collect(),
-                    };
+                    let next = search.legal_after(legal, *guess, pattern);
                     self.stack.push(Frame::Add(child));
                     self.choose(search, next, group, child.filter(|s| s.watched()));
                     return true;

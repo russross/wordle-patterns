@@ -5,6 +5,7 @@ pub mod tail;
 mod wasm;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::ops::AddAssign;
 use std::sync::{Arc, LazyLock, OnceLock};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Pool {
@@ -399,22 +400,42 @@ impl Dictionary {
     }
 
     fn ranked(&self, legal: &[usize], answers: &[usize], limit: usize) -> Vec<Suggestion> {
+        // Search boards fit compact counters. Keep the wider path for callers
+        // supplying a larger answer slice through the native search API.
+        if u16::try_from(answers.len()).is_ok() {
+            self.rank_with_counters::<u16>(legal, answers, limit)
+        } else {
+            self.rank_with_counters::<u64>(legal, answers, limit)
+        }
+    }
+
+    fn rank_with_counters<Count>(
+        &self,
+        legal: &[usize],
+        answers: &[usize],
+        limit: usize,
+    ) -> Vec<Suggestion>
+    where
+        Count: Copy + From<u8> + Into<u64> + AddAssign,
+    {
         let mut best = BinaryHeap::new();
+        let columns: Vec<_> = answers.iter().map(|&answer| self.columns[answer]).collect();
         for &guess in legal {
             let row = self.row(guess);
-            let mut buckets = [0usize; GREEN as usize + 1];
+            let mut buckets = [Count::from(0); GREEN as usize + 1];
             let (mut distinct, mut squares) = (0, 0u64);
 
             // All-green outcomes are solved. Each other bucket adds 2k+1
             // to the squared score when it grows from k to k+1.
-            for &answer in answers {
-                let pattern = row[self.columns[answer]];
+            for &column in &columns {
+                let pattern = row[column];
                 let size = &mut buckets[usize::from(pattern)];
-                distinct += usize::from(*size == 0);
+                let previous = (*size).into();
+                distinct += usize::from(previous == 0);
                 if pattern != GREEN {
-                    squares += 2 * *size as u64 + 1;
+                    squares += 2 * previous + 1;
                 }
-                *size += 1;
+                *size += Count::from(1);
             }
             if distinct <= 1 {
                 continue;
