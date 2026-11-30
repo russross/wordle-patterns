@@ -2,7 +2,7 @@
 // storage stays fixed so JavaScript can copy its five-byte entries directly.
 use crate::{
     Dictionary, Hints, LETTER_BITS, LetterScreen, Word, feedback,
-    tail::{Choice, Job, TailSearch},
+    tail::{Choice, Job, Mode, TailSearch},
 };
 use std::{cell::RefCell, num::NonZeroUsize, sync::LazyLock};
 
@@ -71,7 +71,13 @@ unsafe extern "C" {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn suggest(short_guesses: bool, long_answers: bool, hard: bool, effort: usize) -> bool {
+extern "C" fn suggest(short_guesses: bool, long_answers: bool, mode: u32, effort: usize) -> bool {
+    let mode = match mode {
+        0 => Mode::Normal,
+        1 => Mode::Hard,
+        2 => Mode::Strict,
+        _ => unreachable!("invalid solver mode"),
+    };
     let d = &*DICTIONARY;
     let mut answers: Vec<_> = (0..d.words.len()).collect();
     let mut legal = answers.clone();
@@ -80,12 +86,18 @@ extern "C" fn suggest(short_guesses: bool, long_answers: bool, hard: bool, effor
             let guess = d.words[id];
             let screen = LetterScreen::new(guess, pattern);
             answers.retain(|&i| d.matches_clue(screen, id, pattern, i));
-            if hard {
-                let hints = Hints::new(guess, pattern);
-                legal.retain(|&i| d.allows_guess(&hints, i));
+            match mode {
+                Mode::Normal | Mode::Strict => {}
+                Mode::Hard => {
+                    let hints = Hints::new(guess, pattern);
+                    legal.retain(|&i| d.allows_guess(&hints, i));
+                }
             }
         }
     });
+    if mode == Mode::Strict {
+        legal.clone_from(&answers);
+    }
     let fallback = !short_guesses && !long_answers && !answers.iter().any(|&i| d.short[i]);
     if !fallback && !long_answers {
         answers.retain(|&i| d.short[i]);
@@ -94,7 +106,7 @@ extern "C" fn suggest(short_guesses: bool, long_answers: bool, hard: bool, effor
         legal.retain(|&i| d.short[i]);
     }
 
-    let mut search = TailSearch::new(d, hard, NonZeroUsize::new(effort).unwrap());
+    let mut search = TailSearch::new(d, mode, NonZeroUsize::new(effort).unwrap());
     let job = search.plan(legal.into(), answers, true);
     emit_candidates(&job);
     ACTIVE.with_borrow_mut(|active| *active = Some((search, job, fallback)));

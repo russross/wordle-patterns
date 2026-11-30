@@ -30,9 +30,11 @@ export async function loadSolver(onRow, onBuildProgress = () => {}, onCandidate 
         const forbidden = Number(mask >> 26n);
         return answers.filter(word => wasm.matches_clue(id, pattern, ids.get(word), required, forbidden));
     }
-    function suggest({clues, pool, hard, effort}) {
+    // These values match the mode tags in the WebAssembly entry point.
+    const modeTags = {normal:0, hard:1, strict:2};
+    function suggest({clues, pool, mode, effort}) {
         for (const {word, pattern} of clues) wasm.clue(ids.get(word), pattern);
-        return Boolean(wasm.suggest(pool === 'short', pool === 'long', hard, effort));
+        return Boolean(wasm.suggest(pool === 'short', pool === 'long', modeTags[mode], effort));
     }
     return {words, short, feedback, filterAnswers, suggest, advance:wasm.advance, cancel:wasm.cancel, prepare:wasm.prepare};
 }
@@ -51,12 +53,4 @@ export function colorMasks(prefix, answers, feedback) {
         }
     }
     return masks;
-}
-
-export function dictionarySignature(words, short) {
-    let signature = 2166136261;
-    for (const c of words.join('') + '|' + short.join('')) {
-        signature = Math.imul(signature ^ c.charCodeAt(0), 16777619) >>> 0;
-    }
-    return signature;
 }

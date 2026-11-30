@@ -15,18 +15,25 @@ pub struct Choice {
 type Board = (Vec<usize>, Vec<usize>);
 const DISPLAY_TARGET: usize = 20;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Normal,
+    Hard,
+    Strict,
+}
+
 pub struct TailSearch<'a> {
     dictionary: &'a Dictionary,
-    hard: bool,
+    mode: Mode,
     shortlist: NonZeroUsize,
     memo: HashMap<Board, Choice>,
 }
 
 impl<'a> TailSearch<'a> {
-    pub fn new(dictionary: &'a Dictionary, hard: bool, shortlist: NonZeroUsize) -> Self {
+    pub fn new(dictionary: &'a Dictionary, mode: Mode, shortlist: NonZeroUsize) -> Self {
         Self {
             dictionary,
-            hard,
+            mode,
             shortlist,
             memo: HashMap::new(),
         }
@@ -264,7 +271,7 @@ impl Walk {
         share: Option<Share>,
     ) {
         let key = (
-            if search.hard {
+            if search.mode != Mode::Normal {
                 legal.to_vec()
             } else {
                 Vec::new()
@@ -352,19 +359,27 @@ impl Walk {
                 let child = share.map(|s| s.child(*n - groups.len() - 1, *n));
                 if group.len() == 1 {
                     add(counts, &[1]);
-                } else if search.hard && four_greens(pattern) {
+                } else if search.mode != Mode::Normal && four_greens(pattern) {
                     add(counts, &vec![1; group.len()]);
                 } else {
                     let d = search.dictionary;
-                    let next = if search.hard {
-                        let hints = Hints::new(d.words[*guess], pattern);
-                        legal
+                    // Filter the guess pool separately from the scored answer group.
+                    // In Mixed + Strict, a long-list guess can still match the feedback.
+                    let next = match search.mode {
+                        Mode::Normal => legal.clone(),
+                        Mode::Hard => {
+                            let hints = Hints::new(d.words[*guess], pattern);
+                            legal
+                                .iter()
+                                .copied()
+                                .filter(|&w| d.allows_guess(&hints, w))
+                                .collect()
+                        }
+                        Mode::Strict => legal
                             .iter()
                             .copied()
-                            .filter(|&w| d.allows_guess(&hints, w))
-                            .collect()
-                    } else {
-                        legal.clone()
+                            .filter(|&word| d.pattern(*guess, word) == pattern)
+                            .collect(),
                     };
                     self.stack.push(Frame::Add(child));
                     self.choose(search, next, group, child.filter(|s| s.watched()));
@@ -463,7 +478,7 @@ mod tests {
         for width in [1, 2, 6] {
             let effort = NonZeroUsize::new(width).unwrap();
             let roots = d.ranked(&legal, &answers, legal.len());
-            let mut search = TailSearch::new(&d, false, effort);
+            let mut search = TailSearch::new(&d, Mode::Normal, effort);
             let mut previews = Vec::new();
             let rows = search.suggestions_with_progress(&legal, &answers, |choice| {
                 previews.push(choice.clone())
@@ -477,7 +492,7 @@ mod tests {
             assert_eq!(rows.len(), legal.len());
             for choice in previews {
                 let expected =
-                    TailSearch::new(&d, false, effort).start(&legal, &answers, choice.guess);
+                    TailSearch::new(&d, Mode::Normal, effort).start(&legal, &answers, choice.guess);
                 assert_eq!(choice.counts, expected.counts);
             }
         }
@@ -495,11 +510,40 @@ mod tests {
         let answers = [0, 1, 3, 4, 5];
         let legal = [0, 1, 2, 3, 4, 5];
         let baseline = d.ranked(&legal, &answers, 1)[0].guess;
-        let choice = TailSearch::new(&d, true, NonZeroUsize::MIN)
+        let choice = TailSearch::new(&d, Mode::Hard, NonZeroUsize::MIN)
             .suggestions(&legal, &answers)
             .remove(0);
         assert_eq!(choice.guess, baseline);
         assert_eq!(choice.guess, 2);
+        assert_eq!(choice.counts.iter().sum::<usize>(), answers.len());
+        assert!(choice.counts.len() < answers.len());
+    }
+
+    #[test]
+    fn strict_search_excludes_probes_at_the_root_and_in_feedback_groups() {
+        let d = Dictionary::new(
+            words("batch\ncatch\nchamp\nhatch\nmatch\npatch\nreeds"),
+            vec![true; 7],
+        );
+        d.prepare();
+        let answers = [0, 1, 3, 4, 5, 6];
+        let mut search = TailSearch::new(&d, Mode::Strict, NonZeroUsize::MIN);
+        let mut guesses: Vec<_> = search
+            .suggestions(&answers, &answers)
+            .into_iter()
+            .map(|choice| choice.guess)
+            .collect();
+        guesses.sort_unstable();
+        assert_eq!(guesses, answers);
+
+        // REEDS leaves a family of five answers. CHAMP would split that family,
+        // but Strict must solve it by trying the remaining answers one at a time.
+        assert_eq!(search.start(&answers, &answers, 6).counts, [1; 6]);
+
+        // A separate guess pool can include CHAMP in Mixed. The probe fits the
+        // feedback from REEDS and can split the family on the next turn.
+        let mixed = [0, 1, 2, 3, 4, 5, 6];
+        let choice = search.start(&mixed, &answers, 6);
         assert_eq!(choice.counts.iter().sum::<usize>(), answers.len());
         assert!(choice.counts.len() < answers.len());
     }

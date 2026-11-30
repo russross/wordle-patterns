@@ -403,7 +403,7 @@ impl Dictionary {
         for &guess in legal {
             let row = self.row(guess);
             let mut buckets = [0usize; GREEN as usize + 1];
-            let (mut distinct, mut largest, mut squares) = (0, 0, 0u64);
+            let (mut distinct, mut squares) = (0, 0u64);
 
             // All-green outcomes are solved. Each other bucket adds 2k+1
             // to the squared score when it grows from k to k+1.
@@ -415,14 +415,13 @@ impl Dictionary {
                     squares += 2 * *size as u64 + 1;
                 }
                 *size += 1;
-                largest = largest.max(*size);
             }
             if distinct <= 1 {
                 continue;
             }
 
             // The heap exposes the worst retained guess, including both word tie-breaks.
-            let rank = (Reverse(distinct), largest, squares, self.word_order(guess));
+            let rank = (Reverse(distinct), squares, self.word_order(guess));
             if best.len() < limit {
                 best.push(rank);
             } else if let Some(mut worst) = best.peek_mut()
@@ -433,7 +432,7 @@ impl Dictionary {
         }
         best.into_sorted_vec()
             .into_iter()
-            .map(|(Reverse(patterns), _, _, (_, guess))| Suggestion { guess, patterns })
+            .map(|(Reverse(patterns), _, (_, guess))| Suggestion { guess, patterns })
             .collect()
     }
 }
@@ -519,7 +518,6 @@ mod tests {
             }
             (
                 Reverse(sizes.iter().filter(|&&s| s > 0).count()),
-                sizes.into_iter().max(),
                 sizes[..usize::from(GREEN)]
                     .iter()
                     .map(|s| s * s)
@@ -561,8 +559,8 @@ mod tests {
         assert_eq!(rows.len(), 5);
         let order = [1, 3, 4, 0, 2];
         assert!(rows.iter().map(|row| row.guess).eq(order));
-        let choices =
-            tail::TailSearch::new(&d, true, std::num::NonZeroUsize::MIN).suggestions(&ids, &ids);
+        let choices = tail::TailSearch::new(&d, tail::Mode::Hard, std::num::NonZeroUsize::MIN)
+            .suggestions(&ids, &ids);
         assert!(choices.iter().map(|row| row.guess).eq(order));
         assert!(choices.iter().all(|row| row.counts == [1, 1, 1, 1, 1]));
     }

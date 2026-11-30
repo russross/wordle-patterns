@@ -3,11 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Wordle Patterns</title>
+<title>Wordle Hints</title>
 <link rel="stylesheet" href="style.css">
 <script type="module">
 import('./app.js').catch(error => {
     const status = document.getElementById('hint');
+    status.hidden = false;
+    document.getElementById('progress').hidden = true;
     status.textContent = error.message.startsWith('Could not load ') ?
         error.message : 'Could not load the solver code.';
     const retry = document.createElement('button');
@@ -19,15 +21,17 @@ import('./app.js').catch(error => {
 </head>
 <body><main>
 <header>
-<select id="pool" aria-label="Recommendation dictionary"><option value="mixed">Mixed dictionary</option><option value="short">Short dictionary</option><option value="long">Long dictionary</option></select>
-<label class="toggle"><input id="hard" type="checkbox" checked> Hard mode</label>
-<label class="effort">Effort <select id="effort"></select></label>
-<button id="reset" aria-label="Start over">🔄</button>
-<button id="help-button" aria-label="Help" aria-haspopup="dialog" aria-controls="help">?</button>
+<h1>Wordle Hints</h1>
+<button class="icon-button" id="reset" aria-label="Start over" title="Start over"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 1 2.6 6.4M3 12V5m0 7h7"/></svg></button>
+<button class="icon-button" id="help-button" aria-label="Help" title="Help" aria-haspopup="dialog" aria-controls="help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1.3-1.5 2.5m0 3h.01"/></svg></button>
+<button class="icon-button" id="settings-button" aria-label="Settings" title="Settings" aria-haspopup="dialog" aria-controls="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 3-.6 2.4-1.7 1L5.3 6l-2 3.5L5 11v2l-1.7 1.5 2 3.5 2.4-.4 1.7 1L10 21h4l.6-2.4 1.7-1 2.4.4 2-3.5L19 13v-2l1.7-1.5-2-3.5-2.4.4-1.7-1L14 3z"/><circle cx="12" cy="12" r="3"/></svg></button>
 </header>
 <section class="play" aria-label="Guess board">
 <div tabindex="-1" id="board" aria-label="Guess history"></div>
+<div class="board-status">
 <p id="hint" role="status">Loading solver…</p>
+<progress id="progress" aria-label="Solver progress" hidden></progress>
+</div>
 </section>
 <section class="results" aria-label="Suggestions">
 <div id="scroll" tabindex="0" aria-label="Scrollable suggestions"><div id="reports"></div></div>
@@ -36,24 +40,42 @@ import('./app.js').catch(error => {
 <section id="keyboard" aria-label="On-screen keyboard"></section>
 </main>
 <dialog id="distribution" aria-label="Predicted game lengths"></dialog>
-<dialog id="help" aria-labelledby="help-title">
-<div class="help-content">
-<div class="help-bar"><h1 id="help-title">Solver help</h1><form method="dialog"><button autofocus>Close</button></form></div>
-<p>Use Wordle Patterns alongside your game to choose an opener or find your next guess from the clues you already have.</p>
+<dialog class="page-dialog" id="help" aria-labelledby="help-title">
+<div class="page-content">
+<div class="page-bar"><h1 id="help-title">Solver help</h1><form method="dialog"><button class="icon-button" aria-label="Close help" autofocus><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></form></div>
+<p>Use Wordle Hints alongside your game to choose an opener or find your next guess from the clues you already have.</p>
 
 <h2>Enter your board</h2>
 <p>Type a guess or tap a suggestion to fill the current row. Tap each letter to cycle through its possible colors until the row matches your game. Earlier clues can force a tile’s color. Use backspace to edit, then press <strong>Enter</strong> to record the row and update the suggestions.</p>
-<p>The <strong>Short</strong> and <strong>Long</strong> counts beside each guess show how many words in each list still fit every clue through that row. Tap ↩️ to remove the last guess, or 🔄 to clear the board.</p>
-
-<h2>Choose a dictionary</h2>
-<p><strong>Short</strong> uses the last canonical list of Wordle solutions from before the New York Times appointed a Wordle editor and stopped using a fixed solution list. This mode draws guesses and possible answers from that list.</p>
-<p><strong>Long</strong> uses the current NYT list of allowed guesses. This mode treats every word on it as a possible answer.</p>
-<p><strong>Mixed</strong> suggests guesses from the long list and scores them against the remaining short-list answers. If those run out, it scores against the remaining long-list answers.</p>
-<p><strong>Hard mode</strong> keeps green letters in place and requires the revealed copies of yellow letters. Gray letters and previously yellow positions can be reused. Switch it off to allow any guess in the selected guess list. Possible answers always have to match every recorded clue. You can change either setting mid-game and enter any long-list guess whose feedback fits the board.</p>
+<p>The <strong>Short</strong> and <strong>Long</strong> counts beside each guess show how many words in each list still fit every clue through that row. Tap ↩️ to remove the last guess, or the reset icon to clear the board.</p>
 
 <h2>Read the suggestions</h2>
-<p><strong>Effort</strong> sets how many guesses to consider at each step. The default is 12. Guesses rank first by most distinct feedback patterns, then by smallest largest group of answers, then by smallest sum of squared group sizes excluding all-green outcomes. Short-list membership and alphabetical order break remaining ties. The initial table shows words and pattern counts. Its target is the larger of 20 and the effort setting. The solver scores each listed guess in order, considering up to the selected number of guesses at every later step. As histograms finish, scored guesses move to the top, ranked by fewest long games first.</p>
+<p><strong>Effort</strong> sets how many guesses to consider at each step. The default is 12. Guesses rank first by most distinct feedback patterns, then by smallest sum of squared group sizes excluding all-green outcomes. Short-list membership and alphabetical order break remaining ties. The initial table shows words and pattern counts. Its target is the larger of 20 and the effort setting. The solver scores each listed guess in order, considering up to the selected number of guesses at every later step. As histograms finish, scored guesses move to the top, ranked by fewest long games first.</p>
 <p>An <strong>*</strong> marks a short-list word. Each graph scales to its most frequent game length. Green through blue marks turns one through six, and warm colors mark later solves. Tap a graph after the search finishes or stops to see exact counts. Tap a word to use it as the next guess.</p>
+</div>
+</dialog>
+<dialog class="page-dialog" id="settings" aria-labelledby="settings-title">
+<div class="page-content">
+<div class="page-bar"><h1 id="settings-title">Settings</h1><form method="dialog"><button class="icon-button" aria-label="Close settings" autofocus><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></form></div>
+<form id="solver-settings">
+<fieldset>
+<legend>Dictionary</legend>
+<label class="option"><input type="radio" name="pool" value="short"><span><strong>Short</strong> · Use the old 2,315-word solution list.</span></label>
+<label class="option"><input type="radio" name="pool" value="mixed" checked><span><strong>Mixed</strong> · Use long list for guesses, but score them assuming the solution is from the short list.</span></label>
+<label class="option"><input type="radio" name="pool" value="long"><span><strong>Long</strong> · Use all 14,855 words allowed as guesses.</span></label>
+</fieldset>
+<fieldset>
+<legend>Mode</legend>
+<label class="option"><input type="radio" name="mode" value="normal"><span><strong>Normal</strong> · Allow any word as a guess.</span></label>
+<label class="option"><input type="radio" name="mode" value="hard" checked><span><strong>Hard</strong> · Hard mode rules: guesses must keep green letters in place and include all known yellow letters.</span></label>
+<label class="option"><input type="radio" name="mode" value="strict"><span><strong>Strict</strong> · Only allow guesses that honor all known info about the solution.</span></label>
+</fieldset>
+<fieldset>
+<legend>Effort</legend>
+<label for="effort">Guesses considered at each search step</label>
+<div class="effort-control"><span aria-hidden="true">1</span><input id="effort" name="effort" aria-label="Effort" type="range" min="1" max="32" value="12"><span aria-hidden="true">32</span><output id="effort-value" for="effort">12</output></div>
+</fieldset>
+</form>
 </div>
 </dialog>
 </body>

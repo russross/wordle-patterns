@@ -1,4 +1,4 @@
-import {colorMasks, dictionarySignature, loadSolver, places} from './solver.js';
+import {colorMasks, loadSolver, places} from './solver.js';
 import {compareHistograms, DEFAULT_EFFORT} from './tail.js';
 
 const $ = id => document.getElementById(id);
@@ -8,9 +8,13 @@ let words = [], short = new Set(), feedback, filterAnswers;
 let draft = '', tiles = [], masks = [];
 let worker, activeSearch, nextSearch;
 let tableReady = false;
-const meter = element('progress', '', 'table-progress');
+const meter = $('progress');
+const hint = $('hint');
+const settings = $('solver-settings');
+const {pool, mode, effort} = settings.elements;
 let interrupted = false;
 let pendingResume;
+let cancelTimeout;
 const statusArea = $('search-status');
 let openings;
 const survivors = () => history.at(-1)?.remaining ?? words;
@@ -55,7 +59,7 @@ function render() {
                     const next = (tiles[i] + n) % 3;
                     if (masks[i] & (1 << next)) { tiles[i] = next; break; }
                 }
-                $('hint').textContent = instruction;
+                hint.textContent = instruction;
                 render();
                 board.querySelectorAll('.current button.tile')[i]?.focus({preventScroll:true});
             };
@@ -90,13 +94,13 @@ function edit(key) {
     if (!words.length || finished()) return;
     if (key === 'Enter') {
         if (!words.includes(draft)) {
-            $('hint').textContent = draft.length < 5 ? 'Enter five letters first.' : 'This word is outside the long dictionary.';
+            hint.textContent = draft.length < 5 ? 'Enter five letters first.' : 'This word is outside the long dictionary.';
             return;
         }
         // Any long-list probe can be recorded. Its full feedback must leave an answer.
         const pattern = tiles.reduce((p, value, i) => p + places[i] * value, 0);
         const remaining = filterAnswers(draft, pattern, survivors());
-        if (!remaining.length) { $('hint').textContent = 'These colors leave no possible answer. Check the tiles.'; return; }
+        if (!remaining.length) { hint.textContent = 'These colors leave no possible answer. Check the tiles.'; return; }
         history.push({word:draft, tiles, pattern, remaining, shortCount:remaining.filter(w => short.has(w)).length});
         clearDraft();
         updateBoard();
@@ -115,12 +119,12 @@ function edit(key) {
 function refreshDraft() {
     masks = colorMasks(draft, survivors(), feedback);
     tiles = tiles.map((value,i) => masks[i] & (1 << value) ? value : colors.findIndex((_,c) => masks[i] & (1 << c)));
-    $('hint').textContent = instruction;
+    hint.textContent = instruction;
     render();
 }
 
 function showSuggestions(container, rows, fallback, done) {
-    const solutionDictionary = fallback || $('pool').value === 'long' ? 'long' : 'short';
+    const solutionDictionary = fallback || pool.value === 'long' ? 'long' : 'short';
     const focused = container.contains(document.activeElement) && document.activeElement.dataset.word;
     container.replaceChildren();
     if (fallback) {
@@ -150,11 +154,15 @@ function showSuggestions(container, rows, fallback, done) {
     }
     const body = table.createTBody();
     const nodes = new Map();
+    let averageWidth = 5;
+    table.style.setProperty('--average-width', `${averageWidth}ch`);
     function makeRow({word, counts, patterns}) {
         const row = document.createElement('tr');
         nodes.set(word, row);
         const label = word.toUpperCase() + (short.has(word) ? '*' : '');
-        const button = element('button', label, 'suggestion');
+        const button = element('button', '', 'suggestion');
+        button.append(element('span', label));
+        if (!short.has(word)) button.append('\u00a0');
         button.dataset.word = word;
         button.setAttribute('aria-label', 'Use ' + word.toUpperCase() + ' as next guess');
         button.onclick = () => {
@@ -205,7 +213,14 @@ function showSuggestions(container, rows, fallback, done) {
             dialog.showModal();
         };
         row.insertCell().append(graph);
-        row.insertCell().textContent = mean;
+        // Widen every average together when a rounded value adds an integer digit.
+        if (mean.length > averageWidth) {
+            averageWidth = mean.length;
+            table.style.setProperty('--average-width', `${averageWidth}ch`);
+        }
+        const average = row.insertCell();
+        average.className = 'average';
+        average.append(element('span', mean));
         return row;
     }
     for (const item of rows) body.append(makeRow(item));
@@ -241,14 +256,21 @@ function statusButton(text, action) {
 }
 
 function showStatus(message, button) {
-    meter.remove();
+    hideMeter();
     const label = element('p', message, 'message');
     label.setAttribute('role', 'status');
-    statusArea.replaceChildren(label, button);
+    statusArea.replaceChildren(label);
+    if (button) statusArea.append(button);
+}
+
+function hideMeter() {
+    meter.hidden = true;
+    hint.hidden = false;
 }
 
 function showMeter(max, value, button) {
-    $('scroll').before(meter);
+    hint.hidden = true;
+    meter.hidden = false;
     meter.max = max;
     meter.value = value;
     statusArea.replaceChildren();
@@ -256,8 +278,14 @@ function showMeter(max, value, button) {
 }
 
 // Reconcile the footer and queued board whenever a worker becomes idle.
+function clearCancelTimeout() {
+    clearTimeout(cancelTimeout);
+    cancelTimeout = undefined;
+}
+
 function settle() {
-    meter.remove();
+    clearCancelTimeout();
+    hideMeter();
     statusArea.replaceChildren();
     if (nextSearch) dispatchSearch();
     else if (interrupted) {
@@ -267,6 +295,7 @@ function settle() {
 }
 
 function workerFailed() {
+    clearCancelTimeout();
     worker?.terminate();
     worker = activeSearch = nextSearch = pendingResume = undefined;
     tableReady = false;
@@ -340,13 +369,28 @@ function resumeAfterPaint() {
 function cancelSearch(explicit) {
     interrupted = explicit;
     activeSearch.receive = undefined;
-    showStatus(explicit ? 'Canceling search…' : 'Canceling previous search…',
-        statusButton('Force stop', () => {
-            worker.terminate();
-            activeSearch = pendingResume = undefined;
-            startWorker();
-        }));
+    const search = activeSearch;
+    function forceStop() {
+        if (activeSearch !== search) return;
+        clearCancelTimeout();
+        worker.terminate();
+        activeSearch = pendingResume = undefined;
+        startWorker();
+    }
+
+    // Keep the original deadline when further edits replace the queued board.
+    if (explicit) clearCancelTimeout();
+    else cancelTimeout ??= setTimeout(forceStop, 3000);
+    showStatus(explicit ? 'Canceling search…' : 'Canceling previous search…');
     continueWorker();
+}
+
+// Check the selected list before passing cached rows to the table renderer.
+function isOpeningList(rows) {
+    return Array.isArray(rows) && rows.length > 0 && rows.every(row =>
+        typeof row?.word === 'string' && /^[a-z]{5}$/.test(row.word) &&
+        Array.isArray(row.counts) && row.counts.every(count => Number.isSafeInteger(count) && count >= 0) &&
+        row.counts.some(count => count > 0));
 }
 
 function refresh() {
@@ -365,13 +409,11 @@ function refresh() {
         reports.append(element('p', solved() ? 'Solved in ' + history.length + ' guesses.' : 'Six guesses entered.', 'message'));
         return;
     }
-    const pool = $('pool').value;
-    const hard = $('hard').checked;
-    const effort = Number($('effort').value);
-    const opening = !history.length && openings?.[pool]?.[hard ? 'hard' : 'normal']?.[effort];
+    const input = readSettings();
+    const opening = !history.length && openings?.[input.pool]?.[input.mode]?.[input.effort];
     const list = element('div');
     reports.append(list);
-    if (Array.isArray(opening)) {
+    if (isOpeningList(opening)) {
         showSuggestions(list, opening, false, true);
         return;
     }
@@ -381,7 +423,7 @@ function refresh() {
     if (!worker) return;
     const clues = history.map(({word, pattern}) => ({word, pattern}));
     const search = {
-        input:{clues,pool,hard,effort},
+        input:{clues,...input},
         start() {
             showMeter(100, 0, statusButton('Stop search', () => cancelSearch(true)));
         },
@@ -417,7 +459,7 @@ function refresh() {
 
 function updateBoard() {
     render();
-    $('hint').textContent = finished() ? 'Undo the last row to revise the board.' : instruction;
+    hint.textContent = finished() ? 'Undo the last row to revise the board.' : instruction;
     refresh();
 }
 
@@ -442,8 +484,9 @@ for (const row of ['qwertyuiop','asdfghjkl','zxcvbnm']) {
 }
 $('distribution').onclick = () => $('distribution').close();
 $('help-button').onclick = () => $('help').showModal();
+$('settings-button').onclick = () => $('settings').showModal();
 document.addEventListener('keydown', event => {
-    if ($('help').open || $('distribution').open) return;
+    if (document.querySelector('dialog[open]')) return;
     if (event.ctrlKey || event.metaKey || event.altKey || event.target.matches('select,input')) return;
     if (event.key === 'Enter' && event.target.matches('button') && !event.target.closest('#keyboard')) return;
     if (/^[a-z]$/i.test(event.key) || ['Backspace','Enter'].includes(event.key)) {
@@ -451,31 +494,32 @@ document.addEventListener('keydown', event => {
         edit(event.key.length === 1 ? event.key.toLowerCase() : event.key);
     }
 });
-for (let effort = 1; effort <= 32; effort++) {
-    $('effort').append(new Option(String(effort), String(effort), effort === DEFAULT_EFFORT));
+function readSettings() {
+    return {pool:pool.value, mode:mode.value, effort:effort.valueAsNumber};
 }
-$('effort').value = String(DEFAULT_EFFORT);
 
-// Restore each valid setting independently, leaving the existing defaults intact
-// when storage is unavailable or contains an obsolete value.
+effort.value = String(DEFAULT_EFFORT);
+// Restore each valid setting independently using the existing storage format.
 try {
-    const settings = JSON.parse(localStorage.getItem('settings') ?? 'null');
-    if (settings && typeof settings === 'object') {
-        if (['mixed', 'short', 'long'].includes(settings.pool)) $('pool').value = settings.pool;
-        if (typeof settings.hard === 'boolean') $('hard').checked = settings.hard;
-        if (Number.isInteger(settings.effort) && settings.effort >= 1 && settings.effort <= 32) {
-            $('effort').value = String(settings.effort);
+    const saved = JSON.parse(localStorage.getItem('settings') ?? 'null');
+    if (saved && typeof saved === 'object') {
+        if (['mixed', 'short', 'long'].includes(saved.pool)) pool.value = saved.pool;
+        if (['normal', 'hard', 'strict'].includes(saved.mode)) mode.value = saved.mode;
+        else if (typeof saved.hard === 'boolean') mode.value = saved.hard ? 'hard' : 'normal';
+        if (Number.isInteger(saved.effort) && saved.effort >= Number(effort.min) && saved.effort <= Number(effort.max)) {
+            effort.value = String(saved.effort);
         }
     }
 } catch { /* Continue with the defaults when storage cannot be read. */ }
 
-$('pool').onchange = $('hard').onchange = $('effort').onchange = () => {
+const updateEffort = () => { $('effort-value').value = effort.value; };
+updateEffort();
+effort.oninput = updateEffort;
+settings.onchange = () => {
     try {
-        localStorage.setItem('settings', JSON.stringify({
-            pool: $('pool').value, hard: $('hard').checked, effort: Number($('effort').value)
-        }));
+        localStorage.setItem('settings', JSON.stringify(readSettings()));
     } catch { /* The current session can still use these settings. */ }
-    refresh();
+    if (words.length) refresh();
 };
 $('reset').onclick = () => { history.length = 0; clearDraft(); updateBoard(); };
 startWorker();
@@ -483,5 +527,5 @@ const [solver, cache] = await Promise.all([loadSolver(),
     fetch('openings.json', {signal:AbortSignal.timeout(5000)})
         .then(r => r.ok ? r.json() : null).catch(() => null)]);
 ({words, short, feedback, filterAnswers} = solver);
-if (cache?.algorithm === 'tail-v4' && cache.signature === dictionarySignature(words, [...short])) openings = cache.modes;
+openings = cache?.modes;
 updateBoard();

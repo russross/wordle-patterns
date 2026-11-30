@@ -1,5 +1,6 @@
 mod cli;
 use std::io::{self, BufRead, IsTerminal, Write};
+use wordle_patterns::tail::Mode;
 use wordle_patterns::{
     Dictionary, GREEN, Hints, LetterScreen, PLACES, Pool, Word, openings, parse, tail,
 };
@@ -61,7 +62,12 @@ fn show_suggestions(
     } else {
         guesses
     };
-    let mut search = tail::TailSearch::new(d, options.hard, options.effort);
+    let mode = if options.hard {
+        Mode::Hard
+    } else {
+        Mode::Normal
+    };
+    let mut search = tail::TailSearch::new(d, mode, options.effort);
     let rows = match start {
         Some(guess) if turns_played == 0 => vec![search.start(guesses, targets, guess)],
         _ => search.suggestions(guesses, targets),

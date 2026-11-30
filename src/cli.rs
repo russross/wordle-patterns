@@ -16,7 +16,7 @@ Scoring:
   --effort N  Try up to N heuristic-ranked guesses per board (default 12).
             Minimize counts of the longest games first.
             Use --effort 1 to follow the top heuristic guess at each step.
-  Rank by most feedback buckets, smallest largest bucket, then smallest sum of
+  Rank by most feedback buckets, then smallest sum of
   squared bucket sizes excluding all-green outcomes. Prefer short-list words, then alphabetical order.
   --web-openings  Write opening-cache JSON for every dictionary and Hard Mode setting.
   --start WORD  Show the opening histogram for WORD without recording a guess.
