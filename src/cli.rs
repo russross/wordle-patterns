@@ -2,8 +2,8 @@ use std::num::NonZeroUsize;
 use wordle_patterns::Pool;
 
 pub const HELP: &str = "\
-Usage: wordle-patterns [--dict DICTIONARY] [--hard | --no-hard] [--tail N] [--start WORD]
-       wordle-patterns --web-openings [--tail N]
+Usage: wordle-patterns [--dict DICTIONARY] [--hard | --no-hard] [--effort N] [--start WORD]
+       wordle-patterns --web-openings [--effort N]
 
 Dictionary choices (--dict, --dictionary):
   mixed     Long-list guesses scored against short-list answers (default).
@@ -13,10 +13,11 @@ Dictionary choices (--dict, --dictionary):
   --hard is the default. --no-hard enables regular mode.
 
 Scoring:
-  --tail N  Try up to N baseline-ranked guesses per board (default 12).
+  --effort N  Try up to N heuristic-ranked guesses per board (default 12).
             Minimize counts of the longest games first.
-            Use --tail 1 for the max-buckets baseline.
-  Baseline ranking uses most feedback buckets, then fewest long games first.
+            Use --effort 1 to follow the top heuristic guess at each step.
+  Rank by most feedback buckets, smallest largest bucket, then smallest sum of
+  squared bucket sizes. Prefer short-list words, then alphabetical order.
   --web-openings  Write opening-cache JSON for every dictionary and Hard Mode setting.
   --start WORD  Show the opening histogram for WORD without recording a guess.
   Scoring includes continuations beyond turn six.
@@ -24,11 +25,11 @@ Scoring:
 Play:
   Enter five letters with feedback: uppercase green, .lowercase yellow,
   lowercase gray (example: aR.isE). Press Return once to show suggestions now
-  and after each subsequent valid row. The solver shows up to 20 guesses,
-  capped by the number of possible answers. The first N candidates use tail
-  search. Additional rows follow the baseline and use effort one.
+  and after each subsequent valid row. The suggestion target is 20,
+  raised to at least N, then capped at the remaining answer count. Every
+  selected guess is scored with up to N continuations per board.
   History shows the short and long counts after each guess.
-  Commands: $short, $long, $mixed, $hard (toggle), $undo, $reset.
+  Commands: $short, $long, $mixed, $hard (toggle), $effort N, $undo, $reset.
   Use $start WORD on an empty board. Recording feedback or using $reset clears it.
 Press Ctrl-D to exit. Use -h or --help to show this help.
 
@@ -39,7 +40,7 @@ Examples:
 pub struct Options {
     pub pool: Pool,
     pub hard: bool,
-    pub tail: NonZeroUsize,
+    pub effort: NonZeroUsize,
     pub start: Option<String>,
     pub web_openings: bool,
 }
@@ -47,7 +48,7 @@ pub struct Options {
 pub fn options(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
     let mut pool = None;
     let mut hard = true;
-    let mut tail = NonZeroUsize::new(12).unwrap();
+    let mut effort = NonZeroUsize::new(12).unwrap();
     let mut start = None;
     let mut web_openings = false;
     while let Some(arg) = args.next() {
@@ -83,10 +84,10 @@ pub fn options(mut args: impl Iterator<Item = String>) -> Result<Option<Options>
             });
             continue;
         }
-        if flag == "--tail" {
-            tail = value()?
+        if flag == "--effort" {
+            effort = value()?
                 .parse::<NonZeroUsize>()
-                .map_err(|_| "--tail requires a positive shortlist size")?;
+                .map_err(|_| "--effort requires a positive shortlist size")?;
             continue;
         }
         if flag == "--start" {
@@ -104,7 +105,7 @@ pub fn options(mut args: impl Iterator<Item = String>) -> Result<Option<Options>
     Ok(Some(Options {
         pool: pool.unwrap_or(Pool::Mixed),
         hard,
-        tail,
+        effort,
         start,
         web_openings,
     }))

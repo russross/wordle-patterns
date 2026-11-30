@@ -61,7 +61,7 @@ fn show_suggestions(
     } else {
         guesses
     };
-    let mut search = tail::TailSearch::new(d, options.hard, options.tail);
+    let mut search = tail::TailSearch::new(d, options.hard, options.effort);
     let rows = match start {
         Some(guess) if turns_played == 0 => vec![search.start(guesses, targets, guess)],
         _ => search.suggestions(guesses, targets),
@@ -112,7 +112,7 @@ fn run() -> Result<(), String> {
     };
     let d = Dictionary::load();
     if options.web_openings {
-        return openings::write(&d, options.tail, io::stdout().lock()).map_err(|e| e.to_string());
+        return openings::write(&d, options.effort, io::stdout().lock()).map_err(|e| e.to_string());
     }
     let all: Vec<_> = (0..d.words().len()).collect();
     let mut history: Vec<Turn> = Vec::new();
@@ -133,7 +133,9 @@ fn run() -> Result<(), String> {
         mode_name(options.hard)
     );
     println!("Enter feedback (GREEN, .yellow, gray), or press Return to enable suggestions.");
-    println!("Commands: $short, $long, $mixed, $hard (toggle), $start WORD, $undo, $reset.");
+    println!(
+        "Commands: $short, $long, $mixed, $hard (toggle), $effort N, $start WORD, $undo, $reset."
+    );
     if start.is_some() {
         show_suggestions(&d, &options, &all, &all, 0, start);
     }
@@ -178,6 +180,17 @@ fn run() -> Result<(), String> {
                     mode_name(options.hard)
                 );
             }
+            _ if input.split_whitespace().next() == Some("$effort") => {
+                let mut values = input.split_whitespace().skip(1);
+                let effort = values.next().and_then(|value| value.parse().ok());
+                if let (Some(effort), None) = (effort, values.next()) {
+                    options.effort = effort;
+                    println!("Effort: {effort}.");
+                } else {
+                    println!("Usage: $effort N (positive integer)");
+                    continue;
+                }
+            }
             "$undo" => {
                 if history.pop().is_none() {
                     println!("No guess to undo.");
@@ -211,7 +224,7 @@ fn run() -> Result<(), String> {
             }
             _ if input.starts_with('$') => {
                 println!(
-                    "Unknown command. Use $short, $long, $mixed, $hard, $start WORD, $undo, or $reset."
+                    "Unknown command. Use $short, $long, $mixed, $hard, $effort N, $start WORD, $undo, or $reset."
                 );
                 continue;
             }

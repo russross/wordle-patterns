@@ -212,8 +212,7 @@ function showSuggestions(container, rows, fallback, done) {
     container.append(table);
     if (focused) container.querySelector(`[data-word="${focused}"]`)?.focus({preventScroll:true});
 
-    // A cutoff tie can contain thousands of guesses. Replace only the updated
-    // row when the shared turn axis still fits the new histogram.
+    // Move a scored row in place when the current turn axis still fits.
     return (item, nextWord) => {
         if (item.counts.length > longest || !nodes.has(item.word)) return false;
         const old = nodes.get(item.word);
@@ -394,18 +393,14 @@ function refresh() {
     function receive(data) {
         if (data.candidates || data.row) {
             if (data.candidates) {
-                // A fresh shortlist also removes candidates outside the cutoff.
-                const selected = data.candidates.map(r => pending.get(r.word)?.counts ?
-                    {...r, counts:pending.get(r.word).counts} : r);
-                pending.clear();
-                for (const r of selected) pending.set(r.word, r);
+                for (const r of data.candidates) pending.set(r.word, r);
             } else {
                 pending.set(data.row.word, {...pending.get(data.row.word), ...data.row});
             }
             const rows = [...pending.values()].sort((a, b) => {
                 if (a.counts && b.counts) return compareHistograms(a.counts,b.counts) || compareWords(a.word, b.word);
                 if (a.counts || b.counts) return a.counts ? -1 : 1;
-                return b.patterns - a.patterns || compareWords(a.word, b.word);
+                return 0; // Preserve the solver’s heuristic order for pending guesses.
             });
             if (data.row) {
                 const i = rows.findIndex(r => r.word === data.row.word);

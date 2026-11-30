@@ -5,7 +5,7 @@ use std::thread;
 
 // The browser calculates the same FNV-1a hash over sorted dictionary bytes.
 fn signature(d: &Dictionary) -> u32 {
-    let bytes = d.words.iter().flatten().copied().chain([b'|']).chain(
+    let bytes = d.words.iter().flatten().copied().chain(*b"|").chain(
         d.words
             .iter()
             .zip(d.short.iter())

@@ -1,5 +1,5 @@
 use super::Suggestion;
-use super::{Dictionary, GREEN, Hints, Memo, Search, four_greens};
+use super::{Dictionary, GREEN, Hints, four_greens};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -13,10 +13,11 @@ pub struct Choice {
 }
 
 type Board = (Vec<usize>, Vec<usize>);
-const DISPLAY_LIMIT: usize = 20;
+const DISPLAY_TARGET: usize = 20;
 
 pub struct TailSearch<'a> {
-    ranker: Search<'a>,
+    dictionary: &'a Dictionary,
+    hard: bool,
     shortlist: NonZeroUsize,
     memo: HashMap<Board, Choice>,
 }
@@ -24,12 +25,8 @@ pub struct TailSearch<'a> {
 impl<'a> TailSearch<'a> {
     pub fn new(dictionary: &'a Dictionary, hard: bool, shortlist: NonZeroUsize) -> Self {
         Self {
-            ranker: Search {
-                dictionary,
-                hard,
-                memo: Memo::new(),
-                direct_splits: HashMap::new(),
-            },
+            dictionary,
+            hard,
             shortlist,
             memo: HashMap::new(),
         }
@@ -56,62 +53,41 @@ impl<'a> TailSearch<'a> {
         mut preview: impl FnMut(&Choice),
     ) -> Vec<Choice> {
         let mut job = self.plan(legal.into(), answers.to_vec(), false);
-        while job.advance(self, &mut preview, |_| {}).is_some() {}
+        while job.advance(self, &mut preview).is_some() {}
         job.rows
     }
 
     pub(crate) fn plan(&mut self, legal: Rc<[usize]>, answers: Vec<usize>, watch: bool) -> Job {
-        let limit = self.shortlist.get().max(DISPLAY_LIMIT.min(answers.len()));
-        let mut candidates = if answers.len() > 1 {
-            self.ranker.candidates(&legal, &answers, limit)
-        } else {
-            Vec::new()
+        let limit = self.shortlist.get().max(DISPLAY_TARGET).min(answers.len());
+        let candidates = match answers.as_slice() {
+            [] => Vec::new(),
+            &[guess] => vec![Suggestion { guess, patterns: 1 }],
+            _ => self.dictionary.ranked(&legal, &answers, limit),
         };
-        candidates.retain(|r| r.patterns > 1);
-        candidates.sort_unstable_by_key(|r| {
-            (
-                std::cmp::Reverse(r.patterns),
-                self.ranker.dictionary.word_order(r.guess),
-            )
-        });
 
-        // Pattern counts already determine the total weights of the selected
-        // slots, even when histogram tie-breaks will change their occupants.
-        let width = self.shortlist.get();
-        let baseline_weight = candidates.iter().map(|r| r.patterns as f64).sum::<f64>();
-        let refine_weight = if width == 1 {
-            0.0
-        } else {
-            candidates
-                .iter()
-                .take(width)
-                .map(|r| r.patterns as f64)
-                .sum::<f64>()
-                * (width as f64).powi(2)
-        };
-        let unit = if watch && baseline_weight > 0.0 {
-            100.0 / (baseline_weight + refine_weight)
-        } else {
-            0.0
-        };
-        let rows = if let [guess] = answers[..] {
-            vec![Choice {
-                guess,
-                counts: vec![1],
-            }]
-        } else {
-            Vec::new()
-        };
+        // Allocate each root guess a share of progress proportional to its pattern count.
+        let total: usize = candidates.iter().map(|r| r.patterns).sum();
+        let mut completed = 0;
+        let guesses = candidates
+            .into_iter()
+            .map(|candidate| {
+                let start = completed;
+                completed += candidate.patterns;
+                let share = watch.then(|| {
+                    Share(
+                        100.0 * start as f64 / total as f64,
+                        100.0 * completed as f64 / total as f64,
+                    )
+                });
+                (candidate, share)
+            })
+            .collect::<Vec<_>>()
+            .into_iter();
         Job {
             legal,
             answers,
-            candidates,
-            scored: 0,
-            selected: false,
-            unit,
-            position: 0.0,
-            guesses: Vec::new().into_iter(),
-            rows,
+            guesses,
+            rows: Vec::new(),
             walk: Walk::default(),
             current: None,
             percent: 0.0,
@@ -139,15 +115,10 @@ impl Share {
 }
 
 type Legal = Rc<[usize]>;
-type PlannedGuess = (usize, Option<Share>);
+type PlannedGuess = (Suggestion, Option<Share>);
 pub(crate) struct Job {
     legal: Legal,
     answers: Vec<usize>,
-    candidates: Vec<Suggestion>,
-    scored: usize,
-    selected: bool,
-    unit: f64,
-    position: f64,
     guesses: IntoIter<PlannedGuess>,
     pub(crate) rows: Vec<Choice>,
     walk: Walk,
@@ -158,73 +129,22 @@ pub(crate) struct Job {
 impl Job {
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn candidates(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.candidates.iter().map(|r| (r.guess, r.patterns))
+        self.guesses
+            .as_slice()
+            .iter()
+            .map(|(r, _)| (r.guess, r.patterns))
     }
 
     pub(crate) fn advance(
         &mut self,
         search: &mut TailSearch,
         mut preview: impl FnMut(&Choice),
-        mut selection: impl FnMut(&Self),
     ) -> Option<f64> {
-        // Each baseline histogram is usable immediately. Yield after it even
-        // when its estimated work does not cross a percentage boundary.
-        if let Some(r) = self.candidates.get_mut(self.scored) {
-            r.counts = search
-                .ranker
-                .baseline(&self.legal, &self.answers, r.guess, r.patterns);
-            preview(&Choice {
-                guess: r.guess,
-                counts: r.counts.clone(),
-            });
-            self.scored += 1;
-            self.position += self.unit * r.patterns as f64;
-            self.percent = if self.scored == self.candidates.len()
-                && search.shortlist.get() == 1
-                && self.unit > 0.0
-            {
-                100.0
-            } else {
-                self.position
-            };
-            return Some(self.percent);
-        }
-        if !self.selected {
-            let width = search.shortlist.get();
-            super::select(
-                search.ranker.dictionary,
-                &mut self.candidates,
-                width.max(DISPLAY_LIMIT.min(self.answers.len())),
-            );
-            self.selected = true;
-            selection(self);
-            let mut guesses = Vec::new();
-            for (i, r) in self.candidates.drain(..).enumerate() {
-                if i < width && width > 1 {
-                    let start = self.position;
-                    self.position += self.unit * (width as f64).powi(2) * r.patterns as f64;
-                    let end = if i + 1 == width.min(self.scored) {
-                        100.0
-                    } else {
-                        self.position
-                    };
-                    guesses.push((r.guess, (self.unit > 0.0).then_some(Share(start, end))));
-                } else {
-                    self.rows.push(Choice {
-                        guess: r.guess,
-                        counts: r.counts,
-                    });
-                }
-            }
-            self.guesses = guesses.into_iter();
-            return Some(self.percent);
-        }
-
         loop {
             if !self.walk.step(search) {
                 if let Some((guess, share)) = self.current.take() {
                     let choice = Choice {
-                        guess,
+                        guess: guess.guess,
                         counts: self.walk.result.take().unwrap(),
                     };
                     preview(&choice);
@@ -234,17 +154,17 @@ impl Job {
                     }
                     return Some(self.percent);
                 } else if let Some((guess, share)) = self.guesses.next() {
-                    self.current = Some((guess, share));
                     self.walk.evaluate(
                         search,
                         self.legal.clone(),
                         &self.answers,
-                        guess,
+                        guess.guess,
                         None,
                         share.filter(|s| s.watched()),
                     );
+                    self.current = Some((guess, share));
                 } else {
-                    let dictionary = search.ranker.dictionary;
+                    let dictionary = search.dictionary;
                     self.rows.sort_by(|a, b| {
                         compare(&a.counts, &b.counts).then_with(|| {
                             dictionary
@@ -252,7 +172,6 @@ impl Job {
                                 .cmp(&dictionary.word_order(b.guess))
                         })
                     });
-                    self.rows.truncate(DISPLAY_LIMIT.min(self.answers.len()));
                     return None;
                 }
             }
@@ -308,7 +227,7 @@ impl Walk {
         best: Option<Choice>,
         share: Option<Share>,
     ) {
-        let d = search.ranker.dictionary;
+        let d = search.dictionary;
         let mut groups = HashMap::<u8, Vec<usize>>::new();
         for &answer in answers {
             groups
@@ -317,14 +236,9 @@ impl Walk {
                 .push(answer);
         }
         let mut counts = vec![groups.remove(&GREEN).map_or(0, |group| group.len())];
-        // One answer from each bucket is solved next turn. Pairs contribute one later solve.
-        if groups.values().all(|group| group.len() <= 2) {
-            let pairs = answers.len() - counts[0] - groups.len();
+        if groups.values().all(|group| group.len() == 1) {
             if !groups.is_empty() {
                 counts.push(groups.len());
-            }
-            if pairs > 0 {
-                counts.push(pairs);
             }
             self.result = Some(counts);
             return;
@@ -350,7 +264,7 @@ impl Walk {
         share: Option<Share>,
     ) {
         let key = (
-            if search.ranker.hard {
+            if search.hard {
                 legal.to_vec()
             } else {
                 Vec::new()
@@ -361,8 +275,9 @@ impl Walk {
             self.result = Some(choice.counts.clone());
             return;
         }
-        let width = search.shortlist.get();
-        let guesses = search.ranker.ranked(&legal, &key.1, width);
+        let guesses = search
+            .dictionary
+            .ranked(&legal, &key.1, search.shortlist.get());
         self.stack.push(Frame::Guesses {
             legal,
             key,
@@ -375,7 +290,7 @@ impl Walk {
 
     fn step(&mut self, search: &mut TailSearch) -> bool {
         // Consume a returned histogram before moving the parent iterator.
-        let dictionary = search.ranker.dictionary;
+        let dictionary = search.dictionary;
         let Some(frame) = self.stack.last_mut() else {
             return false;
         };
@@ -437,13 +352,11 @@ impl Walk {
                 let child = share.map(|s| s.child(*n - groups.len() - 1, *n));
                 if group.len() == 1 {
                     add(counts, &[1]);
-                } else if search.ranker.hard && four_greens(pattern) {
+                } else if search.hard && four_greens(pattern) {
                     add(counts, &vec![1; group.len()]);
-                } else if group.len() == 2 || search.ranker.has_direct_split(&group) {
-                    add(counts, &[1, group.len() - 1]);
                 } else {
-                    let d = search.ranker.dictionary;
-                    let next = if search.ranker.hard {
+                    let d = search.dictionary;
+                    let next = if search.hard {
                         let hints = Hints::new(d.words[*guess], pattern);
                         legal
                             .iter()
@@ -539,6 +452,38 @@ mod tests {
     }
 
     #[test]
+    fn every_root_guess_is_scored_once_at_selected_effort() {
+        let d = Dictionary::new(
+            words("batch\ncatch\nchamp\nhatch\nmatch\npatch"),
+            vec![true; 6],
+        );
+        d.prepare();
+        let legal = [0, 1, 2, 3, 4, 5];
+        let answers = [0, 1, 3, 4, 5];
+        for width in [1, 2, 6] {
+            let effort = NonZeroUsize::new(width).unwrap();
+            let roots = d.ranked(&legal, &answers, answers.len());
+            let mut search = TailSearch::new(&d, false, effort);
+            let mut previews = Vec::new();
+            let rows = search.suggestions_with_progress(&legal, &answers, |choice| {
+                previews.push(choice.clone())
+            });
+            assert!(
+                previews
+                    .iter()
+                    .map(|c| c.guess)
+                    .eq(roots.iter().map(|r| r.guess))
+            );
+            assert_eq!(rows.len(), answers.len());
+            for choice in previews {
+                let expected =
+                    TailSearch::new(&d, false, effort).start(&legal, &answers, choice.guess);
+                assert_eq!(choice.counts, expected.counts);
+            }
+        }
+    }
+
+    #[test]
     fn one_candidate_uses_the_baseline_choice() {
         // An answer guess can only peel one word off the family. CHAMP distinguishes
         // three remaining initials at once and has no direct hit.
@@ -549,13 +494,7 @@ mod tests {
         d.prepare();
         let answers = [0, 1, 3, 4, 5];
         let legal = [0, 1, 2, 3, 4, 5];
-        let mut ranker = Search {
-            dictionary: &d,
-            hard: true,
-            memo: Memo::new(),
-            direct_splits: HashMap::new(),
-        };
-        let baseline = ranker.ranked(&legal, &answers, 1)[0].guess;
+        let baseline = d.ranked(&legal, &answers, 1)[0].guess;
         let choice = TailSearch::new(&d, true, NonZeroUsize::MIN)
             .suggestions(&legal, &answers)
             .remove(0);

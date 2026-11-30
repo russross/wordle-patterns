@@ -127,7 +127,7 @@ fn emit(choice: &Choice, preview: bool, fallback: bool) {
 extern "C" fn advance() -> f64 {
     ACTIVE.with_borrow_mut(|active| {
         let (search, job, fallback) = active.as_mut().unwrap();
-        if let Some(percent) = job.advance(search, |c| emit(c, true, *fallback), emit_candidates) {
+        if let Some(percent) = job.advance(search, |c| emit(c, true, *fallback)) {
             return percent;
         }
         for choice in &job.rows {

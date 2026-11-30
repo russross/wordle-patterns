@@ -4,7 +4,7 @@ pub mod tail;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::BinaryHeap;
 use std::sync::{Arc, LazyLock, OnceLock};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Pool {
@@ -398,219 +398,45 @@ impl Dictionary {
         self.row(guess)[self.columns[answer]]
     }
 
-    // A surviving answer is legal in every descendant. If it distinguishes all
-    // answers, the optimal continuation has one direct hit and all others on turn two.
-    fn direct_split(&self, answers: &[usize]) -> Option<usize> {
-        if answers.len() > usize::from(GREEN) + 1 {
-            return None;
-        }
-        answers.iter().copied().find(|&word| {
-            let mut seen = [0u64; 4];
-            answers
-                .iter()
-                .all(|&answer| record_pattern(&mut seen, self.pattern(word, answer)) != 0)
-        })
-    }
-
-    fn pattern_count(&self, guess: usize, answers: &[usize]) -> usize {
-        let mut seen = [0u64; 4];
-        let mut count = 0;
-        let row = self.row(guess);
-        for &answer in answers {
-            count += record_pattern(&mut seen, row[self.columns[answer]]);
-        }
-        count
-    }
-}
-
-fn record_pattern(seen: &mut [u64; 4], pattern: u8) -> usize {
-    let slot = &mut seen[usize::from(pattern >> 6)];
-    let bit = 1u64 << (pattern & 63);
-    let new = usize::from(*slot & bit == 0);
-    *slot |= bit;
-    new
-}
-
-// Histories with the same candidate answers may still permit different probes.
-type Memo = HashMap<(Vec<usize>, Vec<usize>), Vec<usize>>;
-
-struct Search<'a> {
-    dictionary: &'a Dictionary,
-    hard: bool,
-    memo: Memo,
-    direct_splits: HashMap<Vec<usize>, bool>,
-}
-
-impl Search<'_> {
-    // Full feedback determines this result entirely from the surviving answers.
-    // Histories with different legal probes can share the same result.
-    fn has_direct_split(&mut self, answers: &[usize]) -> bool {
-        if let Some(&split) = self.direct_splits.get(answers) {
-            return split;
-        }
-        let split = self.dictionary.direct_split(answers).is_some();
-        self.direct_splits.insert(answers.to_vec(), split);
-        split
-    }
-
-    fn baseline(
-        &mut self,
-        legal: &[usize],
-        answers: &[usize],
-        guess: usize,
-        patterns: usize,
-    ) -> Vec<usize> {
-        let hit = usize::from(answers.binary_search(&guess).is_ok());
-        if answers.len() - patterns <= 1 {
-            return direct_counts(hit, patterns, answers.len());
-        }
-
-        let d = self.dictionary;
-        let mut counts = vec![hit];
-        let mut groups = HashMap::<u8, Vec<usize>>::new();
-        for &answer in answers {
-            let pattern = d.pattern(guess, answer);
-            if pattern != GREEN {
-                groups.entry(pattern).or_default().push(answer);
-            }
-        }
-
-        // Add each disjoint feedback group one turn later in the parent's histogram.
-        for (pattern, group) in groups {
-            if group.len() == 1 {
-                tail::add(&mut counts, &[1]);
-            } else if self.hard && four_greens(pattern) {
-                tail::add(&mut counts, &vec![1; group.len()]);
-            } else if group.len() == 2 || (group.len() <= 12 && self.has_direct_split(&group)) {
-                tail::add(&mut counts, &[1, group.len() - 1]);
-            } else {
-                // The branch answers match the full pattern. Its probes only need the hints.
-                let next;
-                let legal = if self.hard {
-                    let hints = Hints::new(d.words[guess], pattern);
-                    next = legal
-                        .iter()
-                        .copied()
-                        .filter(|&word| d.allows_guess(&hints, word))
-                        .collect::<Vec<_>>();
-                    &next
-                } else {
-                    legal
-                };
-                tail::add(&mut counts, &self.best_baseline(legal, group));
-            }
-        }
-        counts
-    }
-
-    fn best_baseline(&mut self, legal: &[usize], answers: Vec<usize>) -> Vec<usize> {
-        // Regular-mode guesses are fixed for this entire search.
-        let key = (
-            if self.hard {
-                legal.to_vec()
-            } else {
-                Vec::new()
-            },
-            answers,
-        );
-        if let Some(counts) = self.memo.get(&key) {
-            return counts.clone();
-        }
-        let answers = &key.1;
-        let mut maximum = 0;
-        let mut guesses = Vec::new();
+    fn ranked(&self, legal: &[usize], answers: &[usize], limit: usize) -> Vec<Suggestion> {
+        let mut best = BinaryHeap::new();
         for &guess in legal {
-            let patterns = self.dictionary.pattern_count(guess, answers);
-            if patterns > maximum {
-                maximum = patterns;
-                guesses.clear();
+            let row = self.row(guess);
+            let mut buckets = [0usize; GREEN as usize + 1];
+            let (mut distinct, mut largest, mut squares) = (0, 0, 0u64);
+
+            // Growing a bucket from k to k+1 increases its squared size by 2k+1.
+            for &answer in answers {
+                let size = &mut buckets[usize::from(row[self.columns[answer]])];
+                distinct += usize::from(*size == 0);
+                squares += 2 * *size as u64 + 1;
+                *size += 1;
+                largest = largest.max(*size);
             }
-            if patterns == maximum {
-                guesses.push(guess);
+            if distinct <= 1 {
+                continue;
+            }
+
+            // The heap exposes the worst retained guess, including both word tie-breaks.
+            let rank = (Reverse(distinct), largest, squares, self.word_order(guess));
+            if best.len() < limit {
+                best.push(rank);
+            } else if let Some(mut worst) = best.peek_mut()
+                && rank < *worst
+            {
+                *worst = rank;
             }
         }
-
-        // With at most one collision, every unsolved bucket is a singleton or a pair.
-        let best = if answers.len() - maximum <= 1 {
-            let hit = guesses.iter().any(|g| answers.binary_search(g).is_ok());
-            direct_counts(usize::from(hit), maximum, answers.len())
-        } else {
-            guesses
-                .into_iter()
-                .map(|guess| self.baseline(legal, answers, guess, maximum))
-                .min_by(|a, b| tail::compare(a, b))
-                .unwrap()
-        };
-        self.memo.insert(key, best.clone());
-        best
+        best.into_sorted_vec()
+            .into_iter()
+            .map(|(Reverse(patterns), _, _, (_, guess))| Suggestion { guess, patterns })
+            .collect()
     }
-}
-
-// With at most one collision, every unsolved bucket is a singleton or pair.
-fn direct_counts(hit: usize, patterns: usize, answers: usize) -> Vec<usize> {
-    let mut counts = vec![hit];
-    if patterns > hit {
-        counts.push(patterns - hit);
-    }
-    if answers > patterns {
-        counts.push(answers - patterns);
-    }
-    counts
 }
 
 struct Suggestion {
     guess: usize,
     patterns: usize,
-    counts: Vec<usize>,
-}
-
-impl Search<'_> {
-    fn candidates(&self, legal: &[usize], answers: &[usize], limit: usize) -> Vec<Suggestion> {
-        let mut rows: Vec<_> = legal
-            .iter()
-            .map(|&guess| Suggestion {
-                guess,
-                patterns: self.dictionary.pattern_count(guess, answers),
-                counts: Vec::new(),
-            })
-            .collect();
-        if limit < rows.len() {
-            let cutoff = rows
-                .select_nth_unstable_by_key(limit - 1, |r| Reverse(r.patterns))
-                .1
-                .patterns;
-            rows.retain(|r| r.patterns >= cutoff);
-        }
-        rows
-    }
-
-    fn ranked(&mut self, legal: &[usize], answers: &[usize], limit: usize) -> Vec<Suggestion> {
-        let mut rows = self.candidates(legal, answers, limit);
-        for r in &mut rows {
-            r.counts = self.baseline(legal, answers, r.guess, r.patterns);
-        }
-        select(self.dictionary, &mut rows, limit);
-        rows
-    }
-}
-
-// Score every boundary tie before selecting, then visit promising guesses first.
-fn select(dictionary: &Dictionary, rows: &mut Vec<Suggestion>, limit: usize) {
-    let order = |a: &Suggestion, b: &Suggestion| {
-        b.patterns
-            .cmp(&a.patterns)
-            .then_with(|| tail::compare(&a.counts, &b.counts))
-            .then_with(|| {
-                dictionary
-                    .word_order(a.guess)
-                    .cmp(&dictionary.word_order(b.guess))
-            })
-    };
-    if limit < rows.len() {
-        rows.select_nth_unstable_by(limit, order);
-        rows.truncate(limit);
-    }
-    rows.sort_unstable_by(order);
 }
 
 #[cfg(test)]
@@ -676,22 +502,33 @@ mod tests {
     }
 
     #[test]
-    fn baseline_breaks_pattern_ties_by_histogram() {
-        // Both guesses split 24 answers into 14 groups and take 58 total turns.
-        // TOWER solves every answer by turn three. LOUSY takes one fourth turn.
+    fn balanced_buckets_win_before_word_order() {
         let dictionary = Dictionary::new(words("adorn bosom brood cloak coupe crowd doing droit erode evoke floss lofty lousy mambo modal nylon polka polyp prior rouse shone snout tarot tower".replace(' ', "\n").as_str()),vec![true;24]);
         dictionary.prepare();
         let ids: Vec<_> = (0..24).collect();
-        let mut search = Search {
-            dictionary: &dictionary,
-            hard: false,
-            memo: Memo::new(),
-            direct_splits: HashMap::new(),
-        };
-        let rows = search.ranked(&ids, &ids, 1);
-        assert_eq!(dictionary.words()[rows[0].guess], *b"tower");
-        assert_eq!(rows[0].counts, [1, 12, 11]);
-        assert_eq!(search.baseline(&ids, &ids, 12, 14), [1, 13, 9, 1]);
+        // Check each cutoff against a full sort of independently counted partitions.
+        let mut expected = ids.clone();
+        expected.sort_by_key(|&guess| {
+            let mut sizes = [0usize; 243];
+            for &answer in &ids {
+                sizes[dictionary.pattern(guess, answer) as usize] += 1;
+            }
+            (
+                Reverse(sizes.iter().filter(|&&s| s > 0).count()),
+                sizes.into_iter().max(),
+                sizes.iter().map(|s| s * s).sum::<usize>(),
+                guess,
+            )
+        });
+        for limit in 1..=ids.len() {
+            assert!(
+                dictionary
+                    .ranked(&ids, &ids, limit)
+                    .iter()
+                    .map(|r| r.guess)
+                    .eq(expected[..limit].iter().copied())
+            );
+        }
     }
 
     #[test]
@@ -703,22 +540,13 @@ mod tests {
         );
         d.prepare();
         let ids = [0, 1, 2, 3, 4];
-        let mut search = Search {
-            dictionary: &d,
-            hard: true,
-            memo: Memo::new(),
-            direct_splits: HashMap::new(),
-        };
-        let rows = search.ranked(&ids, &ids, ids.len());
+        let rows = d.ranked(&ids, &ids, ids.len());
         assert_eq!(rows.len(), 5);
         let order = [1, 3, 4, 0, 2];
         assert!(rows.iter().map(|row| row.guess).eq(order));
         let choices =
             tail::TailSearch::new(&d, true, std::num::NonZeroUsize::MIN).suggestions(&ids, &ids);
         assert!(choices.iter().map(|row| row.guess).eq(order));
-        assert!(
-            rows.iter()
-                .all(|row| row.counts == [1, 1, 1, 1, 1] && row.patterns == 2)
-        );
+        assert!(choices.iter().all(|row| row.counts == [1, 1, 1, 1, 1]));
     }
 }
