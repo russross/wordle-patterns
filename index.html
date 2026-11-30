@@ -31,9 +31,11 @@ import('./app.js').catch(error => {
 </section>
 <section class="results" aria-label="Suggestions">
 <div id="scroll" tabindex="0" aria-label="Scrollable suggestions"><div id="reports"></div></div>
+<div id="search-status"></div>
 </section>
 <section id="keyboard" aria-label="On-screen keyboard"></section>
 </main>
+<dialog id="distribution" aria-label="Predicted game lengths"></dialog>
 <dialog id="help" aria-labelledby="help-title">
 <div class="help-content">
 <div class="help-bar"><h1 id="help-title">Solver help</h1><form method="dialog"><button autofocus>Close</button></form></div>
@@ -50,8 +52,8 @@ import('./app.js').catch(error => {
 <p><strong>Hard mode</strong> keeps green letters in place and requires the revealed copies of yellow letters. Gray letters and previously yellow positions can be reused. Switch it off to allow any guess in the selected guess list. Possible answers always have to match every recorded clue. You can change either setting mid-game and enter any long-list guess whose feedback fits the board.</p>
 
 <h2>Read the suggestions</h2>
-<p><strong>Effort</strong> sets how many guesses to consider at each step. The default is 12. Effort 1 follows the guess with the most feedback patterns, using mean guesses to break ties. The first group uses the selected effort and minimizes the number of longest games first. Additional rows use Effort 1 and appear in baseline order. The table shows up to 20 guesses, capped by the number of remaining answers.</p>
-<p>An <strong>*</strong> marks a short-list word. Each numbered column shows how many remaining answers are predicted to take that many total turns, including guesses already made and solves beyond six. Tap a word to use it as the next guess.</p>
+<p><strong>Effort</strong> sets how many guesses to consider at each step. The default is 12. Effort 1 follows the guess with the most feedback patterns, breaking ties by minimizing the longest games first. The first group uses the selected effort and minimizes the number of longest games first. Additional rows use Effort 1. The initial list includes pattern-count ties at the cutoff. Histograms appear as guesses are scored and update during refinement. The final table shows up to 20 guesses, capped by the number of remaining answers.</p>
+<p>An <strong>*</strong> marks a short-list word. Each graph scales to its most frequent game length. Green through blue marks turns one through six, and warm colors mark later solves. Tap a graph after the search finishes or stops to see exact counts. Tap a word to use it as the next guess.</p>
 </div>
 </dialog>
 </body>

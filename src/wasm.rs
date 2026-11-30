@@ -2,7 +2,7 @@
 // storage stays fixed so JavaScript can copy its five-byte entries directly.
 use crate::{
     Dictionary, Hints, LETTER_BITS, LetterScreen, Word, feedback,
-    tail::{Choice, TailSearch},
+    tail::{Choice, Job, TailSearch},
 };
 use std::{cell::RefCell, num::NonZeroUsize, sync::LazyLock};
 
@@ -65,6 +65,7 @@ extern "C" fn clue(id: usize, pattern: u8) {
 
 #[link(wasm_import_module = "env")]
 unsafe extern "C" {
+    fn candidate(id: usize, patterns: usize);
     fn build_progress(completed: usize);
     fn row(id: usize, counts: *const usize, len: usize, preview: bool, fallback: bool);
 }
@@ -93,8 +94,25 @@ extern "C" fn suggest(short_guesses: bool, long_answers: bool, hard: bool, effor
         legal.retain(|&i| d.short[i]);
     }
 
-    // The host copies each histogram synchronously while the slice is live.
-    let emit = |choice: &Choice, preview| unsafe {
+    let mut search = TailSearch::new(d, hard, NonZeroUsize::new(effort).unwrap());
+    let job = search.plan(legal.into(), answers, true);
+    emit_candidates(&job);
+    ACTIVE.with_borrow_mut(|active| *active = Some((search, job, fallback)));
+    fallback
+}
+
+fn emit_candidates(job: &Job) {
+    for (id, patterns) in job.candidates() {
+        unsafe { candidate(id, patterns) }
+    }
+}
+
+type Active = (TailSearch<'static>, Job, bool);
+thread_local! {static ACTIVE: RefCell<Option<Active>> = const {RefCell::new(None)};}
+
+// The host copies each histogram before the job releases its storage.
+fn emit(choice: &Choice, preview: bool, fallback: bool) {
+    unsafe {
         row(
             choice.guess,
             choice.counts.as_ptr(),
@@ -102,10 +120,25 @@ extern "C" fn suggest(short_guesses: bool, long_answers: bool, hard: bool, effor
             preview,
             fallback,
         );
-    };
-    let mut search = TailSearch::new(d, hard, NonZeroUsize::new(effort).unwrap());
-    for choice in search.suggestions_with_progress(&legal, &answers, |c| emit(c, true)) {
-        emit(&choice, false);
     }
-    fallback
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn advance() -> f64 {
+    ACTIVE.with_borrow_mut(|active| {
+        let (search, job, fallback) = active.as_mut().unwrap();
+        if let Some(percent) = job.advance(search, |c| emit(c, true, *fallback), emit_candidates) {
+            return percent;
+        }
+        for choice in &job.rows {
+            emit(choice, false, *fallback);
+        }
+        *active = None;
+        -1.0
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn cancel() {
+    ACTIVE.with_borrow_mut(|active| *active = None);
 }

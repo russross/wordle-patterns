@@ -1,8 +1,8 @@
-export async function loadSolver(onRow, onBuildProgress = () => {}) {
+export async function loadSolver(onRow, onBuildProgress = () => {}, onCandidate = () => {}) {
     const url = new URL('./solver.wasm', import.meta.url);
     const response = await fetch(url);
     if (!response.ok) throw Error('Could not load the WebAssembly solver.');
-    const {instance} = await WebAssembly.instantiate(await response.arrayBuffer(), {env:{row, build_progress:onBuildProgress}});
+    const {instance} = await WebAssembly.instantiate(await response.arrayBuffer(), {env:{row, candidate:(id, patterns) => onCandidate({word:words[id], patterns}), build_progress:onBuildProgress}});
     const wasm = instance.exports;
 
     // Each word occupies five contiguous ASCII bytes in dictionary order.
@@ -34,7 +34,7 @@ export async function loadSolver(onRow, onBuildProgress = () => {}) {
         for (const {word, pattern} of clues) wasm.clue(ids.get(word), pattern);
         return Boolean(wasm.suggest(pool === 'short', pool === 'long', hard, effort));
     }
-    return {words, short, feedback, filterAnswers, suggest, prepare:wasm.prepare};
+    return {words, short, feedback, filterAnswers, suggest, advance:wasm.advance, cancel:wasm.cancel, prepare:wasm.prepare};
 }
 
 export const places = [81, 27, 9, 3, 1];

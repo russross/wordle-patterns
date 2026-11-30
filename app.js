@@ -8,8 +8,10 @@ let words = [], short = new Set(), feedback, filterAnswers;
 let draft = '', tiles = [], masks = [];
 let worker, activeSearch, nextSearch;
 let tableReady = false;
-let buildProgressBar;
-let completedTableRows = 0;
+const meter = element('progress', '', 'table-progress');
+let interrupted = false;
+let pendingResume;
+const statusArea = $('search-status');
 let openings;
 const survivors = () => history.at(-1)?.remaining ?? words;
 const solved = () => history.at(-1)?.pattern === 242;
@@ -118,6 +120,7 @@ function refreshDraft() {
 }
 
 function showSuggestions(container, rows, fallback, done) {
+    const solutionDictionary = fallback || $('pool').value === 'long' ? 'long' : 'short';
     const focused = container.contains(document.activeElement) && document.activeElement.dataset.word;
     container.replaceChildren();
     if (fallback) {
@@ -132,19 +135,24 @@ function showSuggestions(container, rows, fallback, done) {
     const table = element('table');
     table.setAttribute('aria-label', 'Ranked guesses and predicted game lengths');
     const head = table.createTHead().insertRow();
-    const longest = Math.max(...rows.map(row => row.counts.length));
-    for (const label of ['Word', 'Mean', ...Array.from({length:longest}, (_, i) => history.length + i + 1)]) {
-        const heading = element('th', String(label));
+    const longest = Math.max(...rows.map(row => row.counts?.length ?? 0));
+    const turns = Array.from({length:history.length + longest}, (_, i) => i + 1);
+    for (const label of longest ? ['Word', '', 'Avg'] : ['Word', 'Patterns']) {
+        const heading = element('th', label);
         heading.scope = 'col';
-        if (label === 'Mean') {
-            heading.title = 'Mean turns';
-            heading.setAttribute('aria-label', 'Mean turns');
+        if (!label) {
+            heading.setAttribute('aria-label', 'Total turns');
+            const axis = element('div', '', 'turn-axis');
+            for (const turn of turns) axis.append(element('span', String(turn)));
+            heading.append(axis);
         }
         head.append(heading);
     }
     const body = table.createTBody();
-    for (const {word, counts} of rows) {
-        const row = body.insertRow();
+    const nodes = new Map();
+    function makeRow({word, counts, patterns}) {
+        const row = document.createElement('tr');
+        nodes.set(word, row);
         const label = word.toUpperCase() + (short.has(word) ? '*' : '');
         const button = element('button', label, 'suggestion');
         button.dataset.word = word;
@@ -155,18 +163,70 @@ function showSuggestions(container, rows, fallback, done) {
             refreshDraft();
             $('board').focus({preventScroll:true});
         };
-        const mean = history.length + counts.reduce((sum, n, i) => sum + n * (i + 1), 0) /
-            counts.reduce((sum, n) => sum + n, 0);
         row.insertCell().append(button);
-        row.insertCell().textContent = mean.toFixed(3);
-        for (let i = 0; i < longest; i++) row.insertCell().textContent = format.format(counts[i] ?? 0);
+        if (!counts) {
+            const cell = row.insertCell();
+            cell.colSpan = longest ? 2 : 1;
+            cell.textContent = patterns + ' patterns';
+            return row;
+        }
+        const total = counts.reduce((sum, n) => sum + n, 0);
+        const frequencies = turns.map(turn => counts[turn - history.length - 1] ?? 0);
+        const mean = (frequencies.reduce((sum, n, i) => sum + n * turns[i], 0) / total).toFixed(3);
+
+        // Keep empty turns on the shared axis and place small counts above their bars.
+        const graph = element('button', '', 'turn-graph');
+        graph.setAttribute('aria-label', 'Game lengths for ' + word.toUpperCase());
+        graph.setAttribute('aria-haspopup', 'dialog');
+        graph.disabled = !done;
+        const peak = Math.max(...counts);
+        frequencies.forEach((count, i) => {
+            const slot = element('span', '', 'turn-slot');
+            const bar = element('span', '', turns[i] > 6 ? 'bar danger' : 'bar');
+            slot.style.setProperty('--height', (100 * count / peak) + '%');
+            if (turns[i] >= 7) bar.style.backgroundColor = `hsl(${(24 - (turns[i] - 7) * 7) % 360} 75% 65%)`;
+            if (count) slot.append(bar);
+            if (count / total < .2) slot.prepend(element('small', format.format(count)));
+            graph.append(slot);
+        });
+
+        // Use the same counts for the detail view even if the ranking updates.
+        graph.onclick = () => {
+            const dialog = $('distribution');
+            const list = element('ol');
+            const lastTurn = frequencies.findLastIndex(count => count > 0);
+            for (const count of frequencies.slice(0, lastTurn + 1)) {
+                list.append(element('li', format.format(count)));
+            }
+            dialog.replaceChildren(element('h2', word.toUpperCase()),
+                element('p', `(from the ${short.has(word) ? 'short' : 'long'} dictionary)`),
+                element('p', `Expected total turns required for each of the ${format.format(total)} remaining ${total === 1 ? 'solution' : 'solutions'} from the ${solutionDictionary} dictionary:`),
+                list, element('p', 'Average of ' + mean + ' turns.'));
+            dialog.showModal();
+        };
+        row.insertCell().append(graph);
+        row.insertCell().textContent = mean;
+        return row;
     }
+    for (const item of rows) body.append(makeRow(item));
     container.append(table);
     if (focused) container.querySelector(`[data-word="${focused}"]`)?.focus({preventScroll:true});
+
+    // A cutoff tie can contain thousands of guesses. Replace only the updated
+    // row when the shared turn axis still fits the new histogram.
+    return (item, nextWord) => {
+        if (item.counts.length > longest || !nodes.has(item.word)) return false;
+        const old = nodes.get(item.word);
+        const restoreFocus = old.contains(document.activeElement);
+        old.remove();
+        const row = makeRow(item);
+        body.insertBefore(row, nodes.get(nextWord) ?? null);
+        if (restoreFocus) row.querySelector('.suggestion').focus({preventScroll:true});
+        return true;
+    };
 }
 
-// Keep the precomputed table in one worker. Superseded searches finish in
-// the background while only the latest board waits to be submitted.
+// Keep the lookup table across searches. Only the latest board waits for the worker.
 function dispatchSearch() {
     if (!tableReady || activeSearch || !nextSearch) return;
     activeSearch = nextSearch;
@@ -175,61 +235,130 @@ function dispatchSearch() {
     worker.postMessage(activeSearch.input);
 }
 
+function statusButton(text, action) {
+    const button = element('button', text);
+    button.onclick = action;
+    return button;
+}
+
+function showStatus(message, button) {
+    meter.remove();
+    const label = element('p', message, 'message');
+    label.setAttribute('role', 'status');
+    statusArea.replaceChildren(label, button);
+}
+
+function showMeter(max, value, button) {
+    $('scroll').before(meter);
+    meter.max = max;
+    meter.value = value;
+    statusArea.replaceChildren();
+    if (button) statusArea.append(button);
+}
+
+// Reconcile the footer and queued board whenever a worker becomes idle.
+function settle() {
+    meter.remove();
+    statusArea.replaceChildren();
+    if (nextSearch) dispatchSearch();
+    else if (interrupted) {
+        for (const graph of $('reports').querySelectorAll('.turn-graph')) graph.disabled = false;
+        showStatus('Search stopped', statusButton('Restart search', refresh));
+    }
+}
+
+function workerFailed() {
+    worker?.terminate();
+    worker = activeSearch = nextSearch = pendingResume = undefined;
+    tableReady = false;
+    showStatus('Could not load or run the suggestion worker.', statusButton('Retry', refresh));
+}
+
 function startWorker() {
     tableReady = false;
-    completedTableRows = 0;
-    const job = new Worker('./worker.js', {type:'module'});
+    showMeter(words.length || 1, 0);
+    let job;
+    try {
+        job = new Worker('./worker.js', {type:'module'});
+    } catch {
+        workerFailed();
+        return;
+    }
+    worker = job;
     job.onmessage = ({data}) => {
+        if (worker !== job) return;
         if (data.completed !== undefined) {
-            completedTableRows = data.completed;
-            if (buildProgressBar) buildProgressBar.value = completedTableRows;
-            return;
-        }
-        if (data.ready) {
+            meter.max = data.total;
+            meter.value = data.completed;
+        } else if (data.ready) {
             tableReady = true;
-            buildProgressBar?.remove();
-            dispatchSearch();
-            return;
-        }
-        const search = activeSearch;
-        if (data.startup) {
-            buildProgressBar?.remove();
-            const latest = nextSearch ?? search;
-            activeSearch = nextSearch = worker = undefined;
-            job.terminate();
-            latest?.receive?.(data);
-            return;
-        }
-        search?.receive?.(data);
-        if (!data.row) {
-            activeSearch = undefined;
-            dispatchSearch();
+            settle();
+        } else if (data.failed) {
+            workerFailed();
+        } else if (data.percent !== undefined) {
+            if (!activeSearch.receive) {
+                job.postMessage({cancel:true});
+                return;
+            }
+            if (data.candidates) activeSearch.receive(data);
+            meter.value = data.percent;
+            resumeAfterPaint();
+        } else {
+            activeSearch.receive?.(data);
+            if (!data.row) {
+                activeSearch = undefined;
+                settle();
+            }
         }
     };
     job.onerror = job.onmessageerror = () => {
-        buildProgressBar?.remove();
-        const search = nextSearch ?? activeSearch;
-        activeSearch = nextSearch = worker = undefined;
-        job.terminate();
-        search?.receive?.({failed:true});
+        if (worker === job) workerFailed();
     };
-    return job;
 }
 
-function tableProgress() {
-    const bar = element('progress', '', 'table-progress');
-    bar.setAttribute('aria-label', 'Building feedback lookup table');
-    bar.max = words.length;
-    bar.value = completedTableRows;
-    buildProgressBar = bar;
-    return bar;
+// A visible page paints the meter before the posted task resumes the worker.
+// Hidden pages can continue immediately because animation frames may be suspended.
+const painted = new MessageChannel();
+let frameTicket = 0;
+function continueWorker() {
+    if (pendingResume === undefined) return;
+    pendingResume = undefined;
+    worker.postMessage(activeSearch.receive ? {resume:true} : {cancel:true});
+}
+painted.port1.onmessage = ({data}) => {
+    if (pendingResume === data) continueWorker();
+};
+document.addEventListener('visibilitychange', () => {
+    if (document.hidden) continueWorker();
+});
+function resumeAfterPaint() {
+    const ticket = ++frameTicket;
+    pendingResume = ticket;
+    if (document.hidden) continueWorker();
+    else requestAnimationFrame(() => painted.port2.postMessage(ticket));
+}
+
+function cancelSearch(explicit) {
+    interrupted = explicit;
+    activeSearch.receive = undefined;
+    showStatus(explicit ? 'Canceling search…' : 'Canceling previous search…',
+        statusButton('Force stop', () => {
+            worker.terminate();
+            activeSearch = pendingResume = undefined;
+            startWorker();
+        }));
+    continueWorker();
 }
 
 function refresh() {
-    if (activeSearch) activeSearch.receive = undefined;
+    // Replace the pending board even when the new board needs no worker search.
     nextSearch = undefined;
+    interrupted = false;
+    if (activeSearch) cancelSearch(false);
+    else if (!worker) startWorker();
+    else if (tableReady) statusArea.replaceChildren();
+
     const reports = $('reports');
-    buildProgressBar = undefined;
     reports.replaceChildren();
     $('scroll').scrollTop = 0;
     if (!words.length) return;
@@ -243,71 +372,49 @@ function refresh() {
     const opening = !history.length && openings?.[pool]?.[hard ? 'hard' : 'normal']?.[effort];
     const list = element('div');
     reports.append(list);
-    if (Array.isArray(opening) && opening.length === 20) {
-        if (worker && !tableReady) {
-            list.before(tableProgress());
-        }
+    if (Array.isArray(opening)) {
         showSuggestions(list, opening, false, true);
         return;
     }
 
-    // Older cache entries contain just the winner. Show it while loading alternatives.
-    const preview = Array.isArray(opening) ? opening : opening ? [opening] : [];
-    const pending = new Map(preview.map(row => [row.word, row]));
-    showSuggestions(list, [...pending.values()], false, false);
-    const loading = element('p', '', 'message');
-    loading.setAttribute('role', 'status');
-    const label = element('span');
-    const cancel = element('button', 'Cancel');
-    if (preview.length && worker && !tableReady) list.before(loading);
-    else reports.append(loading);
-
-    const showRetry = (text, role) => {
-        const retry = element('button', 'Retry');
-        retry.onclick = refresh;
-        loading.setAttribute('role', role);
-        loading.replaceChildren(text, ' ', retry);
-    };
-    const failed = () => showRetry('Could not load or run the suggestion worker.', 'alert');
-    try {
-        worker ??= startWorker();
-    } catch {
-        failed();
-        return;
-    }
+    const pending = new Map();
+    let updateRow;
+    if (!worker) return;
     const clues = history.map(({word, pattern}) => ({word, pattern}));
-    if (tableReady) {
-        label.textContent = 'Waiting for previous search…';
-        loading.append(label, ' ', cancel);
-    } else {
-        loading.append(tableProgress());
-    }
     const search = {
         input:{clues,pool,hard,effort},
         start() {
-            reports.append(loading);
-            loading.replaceChildren(label, ' ', cancel);
-            label.textContent = opening ? 'Calculating more suggestions…' : 'Calculating suggestions…';
+            showMeter(100, 0, statusButton('Stop search', () => cancelSearch(true)));
         },
         receive
     };
-    cancel.onclick = () => {
-        if (nextSearch === search) nextSearch = undefined;
-        search.receive = undefined;
-        showRetry('Calculation canceled.', 'status');
-    };
+    function compareWords(a, b) {
+        return Number(short.has(b)) - Number(short.has(a)) || a.localeCompare(b);
+    }
     function receive(data) {
-        if (data.failed) { failed(); return; }
-        if (data.row) {
-            pending.set(data.row.word, data.row);
-            const rows = [...pending.values()].sort((a, b) =>
-                compareHistograms(a.counts, b.counts) || (a.word < b.word ? -1 : 1));
-            showSuggestions(list, rows, data.fallback, false);
-            label.textContent = 'Calculating more suggestions…';
+        if (data.candidates || data.row) {
+            if (data.candidates) {
+                // A fresh shortlist also removes candidates outside the cutoff.
+                const selected = data.candidates.map(r => pending.get(r.word)?.counts ?
+                    {...r, counts:pending.get(r.word).counts} : r);
+                pending.clear();
+                for (const r of selected) pending.set(r.word, r);
+            } else {
+                pending.set(data.row.word, {...pending.get(data.row.word), ...data.row});
+            }
+            const rows = [...pending.values()].sort((a, b) => {
+                if (a.counts && b.counts) return compareHistograms(a.counts,b.counts) || compareWords(a.word, b.word);
+                if (a.counts || b.counts) return a.counts ? -1 : 1;
+                return b.patterns - a.patterns || compareWords(a.word, b.word);
+            });
+            if (data.row) {
+                const i = rows.findIndex(r => r.word === data.row.word);
+                if (updateRow?.(rows[i], rows[i + 1]?.word)) return;
+            }
+            updateRow = showSuggestions(list, rows, data.fallback, false);
             return;
         }
         showSuggestions(list, data.rows, data.fallback, true);
-        loading.remove();
     }
     nextSearch = search;
     dispatchSearch();
@@ -338,9 +445,10 @@ for (const row of ['qwertyuiop','asdfghjkl','zxcvbnm']) {
     }
     $('keyboard').append(line);
 }
+$('distribution').onclick = () => $('distribution').close();
 $('help-button').onclick = () => $('help').showModal();
 document.addEventListener('keydown', event => {
-    if ($('help').open) return;
+    if ($('help').open || $('distribution').open) return;
     if (event.ctrlKey || event.metaKey || event.altKey || event.target.matches('select,input')) return;
     if (event.key === 'Enter' && event.target.matches('button') && !event.target.closest('#keyboard')) return;
     if (/^[a-z]$/i.test(event.key) || ['Backspace','Enter'].includes(event.key)) {
@@ -352,12 +460,33 @@ for (let effort = 1; effort <= 32; effort++) {
     $('effort').append(new Option(String(effort), String(effort), effort === DEFAULT_EFFORT));
 }
 $('effort').value = String(DEFAULT_EFFORT);
-$('pool').onchange = $('hard').onchange = $('effort').onchange = () => refresh();
+
+// Restore each valid setting independently, leaving the existing defaults intact
+// when storage is unavailable or contains an obsolete value.
+try {
+    const settings = JSON.parse(localStorage.getItem('settings') ?? 'null');
+    if (settings && typeof settings === 'object') {
+        if (['mixed', 'short', 'long'].includes(settings.pool)) $('pool').value = settings.pool;
+        if (typeof settings.hard === 'boolean') $('hard').checked = settings.hard;
+        if (Number.isInteger(settings.effort) && settings.effort >= 1 && settings.effort <= 32) {
+            $('effort').value = String(settings.effort);
+        }
+    }
+} catch { /* Continue with the defaults when storage cannot be read. */ }
+
+$('pool').onchange = $('hard').onchange = $('effort').onchange = () => {
+    try {
+        localStorage.setItem('settings', JSON.stringify({
+            pool: $('pool').value, hard: $('hard').checked, effort: Number($('effort').value)
+        }));
+    } catch { /* The current session can still use these settings. */ }
+    refresh();
+};
 $('reset').onclick = () => { history.length = 0; clearDraft(); updateBoard(); };
-worker = startWorker();
+startWorker();
 const [solver, cache] = await Promise.all([loadSolver(),
-    fetch('opening.json', {signal:AbortSignal.timeout(5000)})
+    fetch('openings.json', {signal:AbortSignal.timeout(5000)})
         .then(r => r.ok ? r.json() : null).catch(() => null)]);
 ({words, short, feedback, filterAnswers} = solver);
-if (cache?.algorithm === 'tail-v1' && cache.signature === dictionarySignature(words, [...short])) openings = cache.modes;
+if (cache?.algorithm === 'tail-v3' && cache.signature === dictionarySignature(words, [...short])) openings = cache.modes;
 updateBoard();

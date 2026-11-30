@@ -16,7 +16,7 @@ Scoring:
   --tail N  Try up to N baseline-ranked guesses per board (default 12).
             Minimize counts of the longest games first.
             Use --tail 1 for the max-buckets baseline.
-  Baseline ranking uses most feedback buckets, then lowest mean turns.
+  Baseline ranking uses most feedback buckets, then fewest long games first.
   --web-openings  Write opening-cache JSON for every dictionary and Hard Mode setting.
   --start WORD  Show the opening histogram for WORD without recording a guess.
   Scoring includes continuations beyond turn six.
