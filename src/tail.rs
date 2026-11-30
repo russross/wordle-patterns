@@ -58,7 +58,7 @@ impl<'a> TailSearch<'a> {
     }
 
     pub(crate) fn plan(&mut self, legal: Rc<[usize]>, answers: Vec<usize>, watch: bool) -> Job {
-        let limit = self.shortlist.get().max(DISPLAY_TARGET).min(answers.len());
+        let limit = self.shortlist.get().max(DISPLAY_TARGET);
         let candidates = match answers.as_slice() {
             [] => Vec::new(),
             &[guess] => vec![Suggestion { guess, patterns: 1 }],
@@ -462,7 +462,7 @@ mod tests {
         let answers = [0, 1, 3, 4, 5];
         for width in [1, 2, 6] {
             let effort = NonZeroUsize::new(width).unwrap();
-            let roots = d.ranked(&legal, &answers, answers.len());
+            let roots = d.ranked(&legal, &answers, legal.len());
             let mut search = TailSearch::new(&d, false, effort);
             let mut previews = Vec::new();
             let rows = search.suggestions_with_progress(&legal, &answers, |choice| {
@@ -474,7 +474,7 @@ mod tests {
                     .map(|c| c.guess)
                     .eq(roots.iter().map(|r| r.guess))
             );
-            assert_eq!(rows.len(), answers.len());
+            assert_eq!(rows.len(), legal.len());
             for choice in previews {
                 let expected =
                     TailSearch::new(&d, false, effort).start(&legal, &answers, choice.guess);

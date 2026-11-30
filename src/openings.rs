@@ -41,7 +41,7 @@ pub fn write(d: &Dictionary, effort: NonZeroUsize, mut output: impl Write) -> io
 
     // Only dictionary words and integers are serialized. Keep progress on stderr.
     writeln!(output, "{{")?;
-    writeln!(output, "  \"algorithm\": \"tail-v3\",")?;
+    writeln!(output, "  \"algorithm\": \"tail-v4\",")?;
     writeln!(output, "  \"signature\": {},", signature(d))?;
     writeln!(output, "  \"modes\": {{")?;
     for (index, pool) in pools.into_iter().enumerate() {

@@ -483,5 +483,5 @@ const [solver, cache] = await Promise.all([loadSolver(),
     fetch('openings.json', {signal:AbortSignal.timeout(5000)})
         .then(r => r.ok ? r.json() : null).catch(() => null)]);
 ({words, short, feedback, filterAnswers} = solver);
-if (cache?.algorithm === 'tail-v3' && cache.signature === dictionarySignature(words, [...short])) openings = cache.modes;
+if (cache?.algorithm === 'tail-v4' && cache.signature === dictionarySignature(words, [...short])) openings = cache.modes;
 updateBoard();

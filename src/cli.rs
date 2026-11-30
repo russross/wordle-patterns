@@ -17,7 +17,7 @@ Scoring:
             Minimize counts of the longest games first.
             Use --effort 1 to follow the top heuristic guess at each step.
   Rank by most feedback buckets, smallest largest bucket, then smallest sum of
-  squared bucket sizes. Prefer short-list words, then alphabetical order.
+  squared bucket sizes excluding all-green outcomes. Prefer short-list words, then alphabetical order.
   --web-openings  Write opening-cache JSON for every dictionary and Hard Mode setting.
   --start WORD  Show the opening histogram for WORD without recording a guess.
   Scoring includes continuations beyond turn six.
@@ -26,7 +26,7 @@ Play:
   Enter five letters with feedback: uppercase green, .lowercase yellow,
   lowercase gray (example: aR.isE). Press Return once to show suggestions now
   and after each subsequent valid row. The suggestion target is 20,
-  raised to at least N, then capped at the remaining answer count. Every
+  raised to at least N. Every
   selected guess is scored with up to N continuations per board.
   History shows the short and long counts after each guess.
   Commands: $short, $long, $mixed, $hard (toggle), $effort N, $undo, $reset.

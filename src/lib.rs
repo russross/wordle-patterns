@@ -405,11 +405,15 @@ impl Dictionary {
             let mut buckets = [0usize; GREEN as usize + 1];
             let (mut distinct, mut largest, mut squares) = (0, 0, 0u64);
 
-            // Growing a bucket from k to k+1 increases its squared size by 2k+1.
+            // All-green outcomes are solved. Each other bucket adds 2k+1
+            // to the squared score when it grows from k to k+1.
             for &answer in answers {
-                let size = &mut buckets[usize::from(row[self.columns[answer]])];
+                let pattern = row[self.columns[answer]];
+                let size = &mut buckets[usize::from(pattern)];
                 distinct += usize::from(*size == 0);
-                squares += 2 * *size as u64 + 1;
+                if pattern != GREEN {
+                    squares += 2 * *size as u64 + 1;
+                }
                 *size += 1;
                 largest = largest.max(*size);
             }
@@ -516,7 +520,10 @@ mod tests {
             (
                 Reverse(sizes.iter().filter(|&&s| s > 0).count()),
                 sizes.into_iter().max(),
-                sizes.iter().map(|s| s * s).sum::<usize>(),
+                sizes[..usize::from(GREEN)]
+                    .iter()
+                    .map(|s| s * s)
+                    .sum::<usize>(),
                 guess,
             )
         });
@@ -529,6 +536,16 @@ mod tests {
                     .eq(expected[..limit].iter().copied())
             );
         }
+    }
+
+    #[test]
+    fn an_immediate_solve_breaks_a_tie_between_identical_splits() {
+        let dictionary = Dictionary::new(words("abhor\nslosh\nslush\nslyly"), vec![true; 4]);
+        dictionary.prepare();
+
+        // Both guesses uniquely identify each answer, but SLOSH can solve immediately.
+        let rows = dictionary.ranked(&[0, 1], &[1, 2, 3], 1);
+        assert_eq!(rows[0].guess, 1);
     }
 
     #[test]
