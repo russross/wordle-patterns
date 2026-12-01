@@ -1,6 +1,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod openings;
 pub mod tail;
+#[cfg(any(target_arch = "wasm32", test))]
+mod timing;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
 use std::cmp::Reverse;
@@ -469,8 +471,28 @@ impl Dictionary {
                 continue;
             }
 
-            // IDs break ties short-first, then alphabetically within each run.
-            let rank = (Reverse(distinct), squares, guess);
+            // Count colored tiles across answers, including solved outcomes.
+            let (mut greens, mut yellows) = (0u64, 0u64);
+            for (pattern, &size) in buckets.iter().enumerate() {
+                let mut tiles = pattern;
+                for _ in 0..5 {
+                    match tiles % 3 {
+                        2 => greens += size.into(),
+                        1 => yellows += size.into(),
+                        _ => {}
+                    }
+                    tiles /= 3;
+                }
+            }
+            // IDs are alphabetical within each dictionary run.
+            let rank = (
+                Reverse(distinct),
+                !self.is_short(guess),
+                squares,
+                Reverse(greens),
+                Reverse(yellows),
+                guess,
+            );
             if best.len() < limit {
                 best.push(rank);
             } else if let Some(mut worst) = best.peek_mut()
@@ -481,7 +503,7 @@ impl Dictionary {
         }
         best.into_sorted_vec()
             .into_iter()
-            .map(|(Reverse(patterns), _, guess)| Suggestion { guess, patterns })
+            .map(|(Reverse(patterns), _, _, _, _, guess)| Suggestion { guess, patterns })
             .collect()
     }
 }
@@ -573,10 +595,37 @@ mod tests {
             }
             (
                 Reverse(sizes.iter().filter(|&&s| s > 0).count()),
+                !dictionary.is_short(guess),
                 sizes[..usize::from(GREEN)]
                     .iter()
                     .map(|s| s * s)
                     .sum::<usize>(),
+                Reverse(
+                    sizes
+                        .iter()
+                        .enumerate()
+                        .map(|(pattern, size)| {
+                            PLACES
+                                .iter()
+                                .filter(|&&place| pattern / usize::from(place) % 3 == 2)
+                                .count()
+                                * size
+                        })
+                        .sum::<usize>(),
+                ),
+                Reverse(
+                    sizes
+                        .iter()
+                        .enumerate()
+                        .map(|(pattern, size)| {
+                            PLACES
+                                .iter()
+                                .filter(|&&place| pattern / usize::from(place) % 3 == 1)
+                                .count()
+                                * size
+                        })
+                        .sum::<usize>(),
+                ),
                 guess,
             )
         });

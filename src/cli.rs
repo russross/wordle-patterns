@@ -160,7 +160,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_match_web_settings() {
+    fn defaults_for_interactive_cli() {
         let options = parse(&[]).unwrap();
         assert!(options.pool == Pool::Mixed && options.mode == Mode::Hard);
         assert_eq!(options.suggestions.get(), 10);

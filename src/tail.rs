@@ -87,7 +87,13 @@ impl<'a> TailSearch<'a> {
         suggestions: NonZeroUsize,
         mut preview: impl FnMut(&Choice),
     ) -> Vec<Choice> {
-        let mut job = self.plan(legal.into(), answers.to_vec(), suggestions, false);
+        let mut job = Job::plan(
+            self.dictionary,
+            legal.into(),
+            answers.to_vec(),
+            suggestions,
+            false,
+        );
         while job.advance(self, &mut preview).is_some() {}
         job.rows
     }
@@ -100,7 +106,13 @@ impl<'a> TailSearch<'a> {
         suggestions: NonZeroUsize,
         mut progress: impl FnMut(usize, usize, usize, usize, usize, usize),
     ) -> Vec<Choice> {
-        let mut job = self.plan(legal.into(), answers.to_vec(), suggestions, false);
+        let mut job = Job::plan(
+            self.dictionary,
+            legal.into(),
+            answers.to_vec(),
+            suggestions,
+            false,
+        );
         let mut rows = Vec::new();
         while job
             .advance_with_progress(self, |row| rows.push(row.clone()), &mut progress)
@@ -108,9 +120,42 @@ impl<'a> TailSearch<'a> {
         {}
         rows
     }
+}
 
+// Each tick represents 1%. Only frames crossing two or more ticks subdivide.
+#[derive(Clone, Copy)]
+struct Share(f64, f64);
+impl Share {
+    fn child(self, i: usize, n: usize) -> Self {
+        let edge = |k| {
+            if k == n {
+                self.1
+            } else {
+                self.0 + (self.1 - self.0) * (k as f64) / (n as f64)
+            }
+        };
+        Self(edge(i), edge(i + 1))
+    }
+    fn watched(self) -> bool {
+        self.1.floor() - self.0.floor() >= 2.0
+    }
+}
+
+type Legal = Rc<[usize]>;
+type PlannedGuess = (Suggestion, Option<Share>);
+pub(crate) struct Job {
+    legal: Legal,
+    answers: Vec<usize>,
+    guesses: IntoIter<PlannedGuess>,
+    pub(crate) rows: Vec<Choice>,
+    walk: Walk,
+    current: Option<PlannedGuess>,
+    percent: f64,
+}
+
+impl Job {
     pub(crate) fn plan(
-        &mut self,
+        dictionary: &Dictionary,
         legal: Rc<[usize]>,
         answers: Vec<usize>,
         suggestions: NonZeroUsize,
@@ -119,17 +164,22 @@ impl<'a> TailSearch<'a> {
         let candidates = match answers.as_slice() {
             [] => Vec::new(),
             &[guess] => vec![Suggestion { guess, patterns: 1 }],
-            _ => self.dictionary.ranked(&legal, &answers, suggestions.get()),
+            _ => dictionary.ranked(&legal, &answers, suggestions.get()),
         };
         Self::plan_candidates(legal, answers, candidates, watch)
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub(crate) fn plan_guess(&self, legal: Legal, answers: Vec<usize>, guess: usize) -> Job {
+    pub(crate) fn plan_guess(
+        dictionary: &Dictionary,
+        legal: Legal,
+        answers: Vec<usize>,
+        guess: usize,
+    ) -> Job {
         // A proposed guess can be outside the continuation pool or produce just one pattern.
         let mut seen = [false; GREEN as usize + 1];
         for &answer in &answers {
-            seen[usize::from(self.dictionary.pattern(guess, answer))] = true;
+            seen[usize::from(dictionary.pattern(guess, answer))] = true;
         }
         let patterns = seen.into_iter().filter(|&present| present).count();
         let candidates = vec![Suggestion { guess, patterns }];
@@ -170,40 +220,7 @@ impl<'a> TailSearch<'a> {
             percent: 0.0,
         }
     }
-}
 
-// Each tick represents 1%. Only frames crossing two or more ticks subdivide.
-#[derive(Clone, Copy)]
-struct Share(f64, f64);
-impl Share {
-    fn child(self, i: usize, n: usize) -> Self {
-        let edge = |k| {
-            if k == n {
-                self.1
-            } else {
-                self.0 + (self.1 - self.0) * (k as f64) / (n as f64)
-            }
-        };
-        Self(edge(i), edge(i + 1))
-    }
-    fn watched(self) -> bool {
-        self.1.floor() - self.0.floor() >= 2.0
-    }
-}
-
-type Legal = Rc<[usize]>;
-type PlannedGuess = (Suggestion, Option<Share>);
-pub(crate) struct Job {
-    legal: Legal,
-    answers: Vec<usize>,
-    guesses: IntoIter<PlannedGuess>,
-    pub(crate) rows: Vec<Choice>,
-    walk: Walk,
-    current: Option<PlannedGuess>,
-    percent: f64,
-}
-
-impl Job {
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn candidates(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.guesses

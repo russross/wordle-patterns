@@ -57,10 +57,11 @@ export async function loadSolver(onRow, onBuildProgress = () => {}, onCandidate 
     }
     // These values match the mode tags in the WebAssembly entry point.
     const modeTags = {normal:0, hard:1, strict:2};
-    function suggest({clues, pool, mode, effort, suggestions, proposed}) {
+    function suggest({clues, pool, mode, thinkingTime, suggestions, proposed, effort = 0}) {
         for (const {word, pattern} of clues) wasm.clue(ids.get(word), pattern);
-        return Boolean(wasm.suggest(pool === 'short', pool === 'long', modeTags[mode], effort, suggestions,
-            ids.get(proposed) ?? count));
+        const plan = wasm.suggest(pool === 'short', pool === 'long', modeTags[mode], thinkingTime,
+            suggestions, ids.get(proposed) ?? count, effort);
+        return {fallback:Boolean(plan & 1), effort:plan >>> 1};
     }
     return {words, isShort, feedback, filterAnswers, suggest, advance:wasm.advance, prepare};
 }

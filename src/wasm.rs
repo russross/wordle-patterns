@@ -3,6 +3,7 @@
 use crate::{
     Dictionary, Hints, LETTER_BITS, LetterScreen, Pool, Word, feedback, select_pool,
     tail::{Choice, Job, Mode, TailSearch},
+    timing::effort_for,
 };
 use std::{cell::RefCell, num::NonZeroUsize, sync::LazyLock};
 
@@ -86,10 +87,11 @@ extern "C" fn suggest(
     short_guesses: bool,
     long_answers: bool,
     mode: u32,
-    effort: usize,
+    seconds: usize,
     suggestions: usize,
     proposed: usize,
-) -> bool {
+    effort: usize,
+) -> usize {
     let mode = match mode {
         0 => Mode::Normal,
         1 => Mode::Hard,
@@ -126,22 +128,35 @@ extern "C" fn suggest(
     };
     let (legal, answers, fallback) = select_pool(d, pool, &legal, &answers);
 
-    let mut search = TailSearch::new(d, mode, NonZeroUsize::new(effort).unwrap());
-    let legal = legal.into();
-    let answers = answers.to_vec();
-    let job = if proposed < d.words.len() {
-        search.plan_guess(legal, answers, proposed)
+    // A draft with a remembered width skips ranking the board again. If the
+    // board search stopped before planning finished, select its width here.
+    let proposed = (proposed < d.words.len()).then_some(proposed);
+    let (job, effort) = if let (Some(guess), Some(effort)) = (proposed, NonZeroUsize::new(effort)) {
+        (
+            Job::plan_guess(d, legal.into(), answers.to_vec(), guess),
+            effort,
+        )
     } else {
-        search.plan(
-            legal,
-            answers,
+        let job = Job::plan(
+            d,
+            legal.into(),
+            answers.to_vec(),
             NonZeroUsize::new(suggestions).unwrap(),
             true,
-        )
+        );
+        let patterns: Vec<_> = job.candidates().map(|(_, count)| count).collect();
+        let effort = effort_for(mode, legal.len(), answers.len(), &patterns, seconds);
+        let job = match proposed {
+            Some(guess) => Job::plan_guess(d, legal.into(), answers.to_vec(), guess),
+            None => job,
+        };
+        (job, effort)
     };
+    let search = TailSearch::new(d, mode, effort);
     emit_candidates(&job);
     ACTIVE.with_borrow_mut(|active| *active = Some((search, job, fallback)));
-    fallback
+    // Pack the fallback flag into the low bit of the returned effort.
+    (effort.get() << 1) | usize::from(fallback)
 }
 
 fn emit_candidates(job: &Job) {

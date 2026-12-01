@@ -1,5 +1,5 @@
 import {colorMasks, loadSolver, places} from './solver.js';
-import {compareHistograms, DEFAULT_EFFORT} from './tail.js';
+import {compareHistograms} from './tail.js';
 
 const $ = id => document.getElementById(id);
 const colors = ['gray', 'yellow', 'green'];
@@ -13,7 +13,7 @@ let tableSnapshot;
 const meter = $('progress');
 const hint = $('hint');
 const settings = $('solver-settings');
-const {pool, mode, effort, suggestions} = settings.elements;
+const {pool, mode, thinkingTime, suggestions} = settings.elements;
 let interrupted = false;
 const statusArea = $('search-status');
 let openings;
@@ -296,15 +296,18 @@ function syncPreview() {
 
 function previewSearch(proposal) {
     const word = proposal.row.word;
+    const board = report;
     return {
-        input:{...report.input, proposed:word},
+        // A draft can be created while the worker is still selecting the board effort.
+        get input() { return {...board.input, proposed:word, effort:board.effort}; },
         start() {
             showMeter(100, 0, statusButton('Stop search', () => {
                 proposal.stopped = true;
                 cancelSearch();
             }), `Evaluation progress for ${word.toUpperCase()}`);
         },
-        receive({rows}) {
+        receive({rows, effort}) {
+            if (effort !== undefined) board.effort = effort;
             if (!rows) return;
             proposal.row = {...proposal.row, ...rows[0]};
             renderReport(word);
@@ -499,6 +502,7 @@ function refresh() {
     };
     // Candidate batches can include the draft before its queued job starts.
     function receive(data) {
+        if (data.effort !== undefined) report.effort = data.effort;
         report.fallback = data.fallback;
         if (data.row) {
             const {word} = data.row;
@@ -552,10 +556,11 @@ document.addEventListener('keydown', event => {
     }
 });
 function readSettings() {
-    return {pool:pool.value, mode:mode.value, effort:effort.valueAsNumber, suggestions:suggestions.valueAsNumber};
+    return {pool:pool.value, mode:mode.value, suggestions:suggestions.valueAsNumber,
+            thinkingTime:thinkingTime.valueAsNumber};
 }
 
-effort.value = String(DEFAULT_EFFORT);
+thinkingTime.value = thinkingTime.defaultValue;
 // Restore each valid setting independently using the existing storage format.
 try {
     const saved = JSON.parse(localStorage.getItem('settings') ?? 'null');
@@ -563,16 +568,14 @@ try {
         if (['mixed', 'short', 'long'].includes(saved.pool)) pool.value = saved.pool;
         if (['normal', 'hard', 'strict'].includes(saved.mode)) mode.value = saved.mode;
         else if (typeof saved.hard === 'boolean') mode.value = saved.hard ? 'hard' : 'normal';
-        for (const slider of [effort, suggestions]) {
-            const value = saved[slider.name];
-            if (Number.isInteger(value) && value >= Number(slider.min) && value <= Number(slider.max)) {
-                slider.valueAsNumber = value;
-            }
+        const count = saved.suggestions;
+        if (Number.isInteger(count) && count >= Number(suggestions.min) && count <= Number(suggestions.max)) {
+            suggestions.valueAsNumber = count;
         }
     }
 } catch { /* Continue with the defaults when storage cannot be read. */ }
 
-for (const slider of [effort, suggestions]) {
+for (const slider of [thinkingTime, suggestions]) {
     const output = $(slider.id + '-value');
     const update = () => { output.value = slider.value; };
     update();
@@ -580,7 +583,8 @@ for (const slider of [effort, suggestions]) {
 }
 settings.onchange = () => {
     try {
-        localStorage.setItem('settings', JSON.stringify(readSettings()));
+        const {pool, mode, suggestions} = readSettings();
+        localStorage.setItem('settings', JSON.stringify({pool, mode, suggestions}));
     } catch { /* The current session can still use these settings. */ }
     if (words.length) refresh();
 };

@@ -18,8 +18,9 @@ self.onmessage = async ({data:{snapshot}}) => {
                 candidates = [];
                 if (!data.resume) {
                     rows = [];
-                    fallback = solver.suggest(data);
-                    self.postMessage({fallback, candidates, percent:0});
+                    const plan = solver.suggest(data);
+                    fallback = plan.fallback;
+                    self.postMessage({...plan, candidates, percent:0});
                     return;
                 }
                 const percent = solver.advance();

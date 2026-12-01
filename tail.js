@@ -5,5 +5,3 @@ export function compareHistograms(left, right) {
     }
     return 0;
 }
-
-export const DEFAULT_EFFORT = 12;
