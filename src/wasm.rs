@@ -1,7 +1,7 @@
-// Only the persistent search worker builds the feedback table. Dictionary
+// Search workers build or restore the feedback table. Dictionary
 // storage stays fixed so JavaScript can copy its five-byte entries directly.
 use crate::{
-    Dictionary, Hints, LETTER_BITS, LetterScreen, Word, feedback,
+    Dictionary, Hints, LETTER_BITS, LetterScreen, Pool, Word, feedback, select_pool,
     tail::{Choice, Job, Mode, TailSearch},
 };
 use std::{cell::RefCell, num::NonZeroUsize, sync::LazyLock};
@@ -10,8 +10,18 @@ static DICTIONARY: LazyLock<Dictionary> = LazyLock::new(Dictionary::metadata);
 thread_local! { static CLUES: RefCell<Vec<(usize,u8)>> = const { RefCell::new(Vec::new()) }; }
 
 #[unsafe(no_mangle)]
-extern "C" fn prepare() {
-    DICTIONARY.prepare_with_progress(|completed| unsafe { build_progress(completed) });
+extern "C" fn prepare(restore: bool) -> *const u8 {
+    if restore {
+        DICTIONARY.patterns.get_or_init(|| {
+            let mut table = vec![0; DICTIONARY.words.len().pow(2)].into_boxed_slice();
+            // JavaScript fills the allocation synchronously before searches can read it.
+            unsafe { restore_patterns(table.as_mut_ptr(), table.len()) };
+            table
+        });
+    } else {
+        DICTIONARY.prepare_with_progress(|completed| unsafe { build_progress(completed) });
+    }
+    DICTIONARY.patterns.get().unwrap().as_ptr()
 }
 
 #[unsafe(no_mangle)]
@@ -23,8 +33,8 @@ extern "C" fn word_bytes() -> *const Word {
     DICTIONARY.words.as_ptr()
 }
 #[unsafe(no_mangle)]
-extern "C" fn is_short(id: usize) -> bool {
-    DICTIONARY.short[id]
+extern "C" fn short_count() -> usize {
+    DICTIONARY.short_count()
 }
 
 // Prefix editing packs five letters into five-bit fields, with 31 for a blank.
@@ -67,11 +77,19 @@ extern "C" fn clue(id: usize, pattern: u8) {
 unsafe extern "C" {
     fn candidate(id: usize, patterns: usize);
     fn build_progress(completed: usize);
+    fn restore_patterns(table: *mut u8, len: usize);
     fn row(id: usize, counts: *const usize, len: usize, preview: bool, fallback: bool);
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn suggest(short_guesses: bool, long_answers: bool, mode: u32, effort: usize) -> bool {
+extern "C" fn suggest(
+    short_guesses: bool,
+    long_answers: bool,
+    mode: u32,
+    effort: usize,
+    suggestions: usize,
+    proposed: usize,
+) -> bool {
     let mode = match mode {
         0 => Mode::Normal,
         1 => Mode::Hard,
@@ -98,16 +116,29 @@ extern "C" fn suggest(short_guesses: bool, long_answers: bool, mode: u32, effort
     if mode == Mode::Strict {
         legal.clone_from(&answers);
     }
-    let fallback = !short_guesses && !long_answers && !answers.iter().any(|&i| d.short[i]);
-    if !fallback && !long_answers {
-        answers.retain(|&i| d.short[i]);
-    }
-    if short_guesses {
-        legal.retain(|&i| d.short[i]);
-    }
+    // Filtering clues preserves ID order for shared short-list selection.
+    let pool = if short_guesses {
+        Pool::Short
+    } else if long_answers {
+        Pool::Long
+    } else {
+        Pool::Mixed
+    };
+    let (legal, answers, fallback) = select_pool(d, pool, &legal, &answers);
 
     let mut search = TailSearch::new(d, mode, NonZeroUsize::new(effort).unwrap());
-    let job = search.plan(legal.into(), answers, true);
+    let legal = legal.into();
+    let answers = answers.to_vec();
+    let job = if proposed < d.words.len() {
+        search.plan_guess(legal, answers, proposed)
+    } else {
+        search.plan(
+            legal,
+            answers,
+            NonZeroUsize::new(suggestions).unwrap(),
+            true,
+        )
+    };
     emit_candidates(&job);
     ACTIVE.with_borrow_mut(|active| *active = Some((search, job, fallback)));
     fallback
@@ -148,9 +179,4 @@ extern "C" fn advance() -> f64 {
         *active = None;
         -1.0
     })
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn cancel() {
-    ACTIVE.with_borrow_mut(|active| *active = None);
 }

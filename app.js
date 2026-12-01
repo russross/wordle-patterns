@@ -4,16 +4,17 @@ import {compareHistograms, DEFAULT_EFFORT} from './tail.js';
 const $ = id => document.getElementById(id);
 const colors = ['gray', 'yellow', 'green'];
 const history = [];
-let words = [], short = new Set(), feedback, filterAnswers;
+let words = [], isShort, feedback, filterAnswers;
 let draft = '', tiles = [], masks = [];
 let worker, activeSearch, nextSearch;
+let report, preview;
 let tableReady = false;
+let tableSnapshot;
 const meter = $('progress');
 const hint = $('hint');
 const settings = $('solver-settings');
-const {pool, mode, effort} = settings.elements;
+const {pool, mode, effort, suggestions} = settings.elements;
 let interrupted = false;
-let cancelTimeout;
 const statusArea = $('search-status');
 let openings;
 const survivors = () => history.at(-1)?.remaining ?? words;
@@ -100,7 +101,7 @@ function edit(key) {
         const pattern = tiles.reduce((p, value, i) => p + places[i] * value, 0);
         const remaining = filterAnswers(draft, pattern, survivors());
         if (!remaining.length) { hint.textContent = 'These colors leave no possible answer. Check the tiles.'; return; }
-        history.push({word:draft, tiles, pattern, remaining, shortCount:remaining.filter(w => short.has(w)).length});
+        history.push({word:draft, tiles, pattern, remaining, shortCount:remaining.filter(isShort).length});
         clearDraft();
         updateBoard();
         return;
@@ -120,6 +121,7 @@ function refreshDraft() {
     tiles = tiles.map((value,i) => masks[i] & (1 << value) ? value : colors.findIndex((_,c) => masks[i] & (1 << c)));
     hint.textContent = instruction;
     render();
+    syncPreview();
 }
 
 function showSuggestions(container, rows, fallback, done) {
@@ -130,7 +132,7 @@ function showSuggestions(container, rows, fallback, done) {
         container.append(element('p', 'Mixed · shortlist exhausted, scoring long list', 'fallback'));
     }
     if (!rows.length) {
-        if (done) container.append(element('p', 'No short-list answers remain.', 'message'));
+        if (done && !interrupted) container.append(element('p', 'No short-list answers remain.', 'message'));
         return;
     }
 
@@ -158,10 +160,11 @@ function showSuggestions(container, rows, fallback, done) {
     function makeRow({word, counts, patterns}) {
         const row = document.createElement('tr');
         nodes.set(word, row);
-        const label = word.toUpperCase() + (short.has(word) ? '*' : '');
+        row.classList.toggle('proposed', word === draft);
+        const label = word.toUpperCase() + (isShort(word) ? '*' : '');
         const button = element('button', '', 'suggestion');
         button.append(element('span', label));
-        if (!short.has(word)) button.append('\u00a0');
+        if (!isShort(word)) button.append('\u00a0');
         button.dataset.word = word;
         button.setAttribute('aria-label', 'Use ' + word.toUpperCase() + ' as next guess');
         button.onclick = () => {
@@ -206,7 +209,7 @@ function showSuggestions(container, rows, fallback, done) {
                 list.append(element('li', format.format(count)));
             }
             dialog.replaceChildren(element('h2', word.toUpperCase()),
-                element('p', `(from the ${short.has(word) ? 'short' : 'long'} dictionary)`),
+                element('p', `(from the ${isShort(word) ? 'short' : 'long'} dictionary)`),
                 element('p', `Expected total turns required for each of the ${format.format(total)} remaining ${total === 1 ? 'solution' : 'solutions'} from the ${solutionDictionary} dictionary:`),
                 list, element('p', 'Average of ' + mean + ' turns.'));
             dialog.showModal();
@@ -239,12 +242,85 @@ function showSuggestions(container, rows, fallback, done) {
     };
 }
 
-// Keep the lookup table across searches. Only the latest board waits for the worker.
+function highlightDraft(center) {
+    const scroll = $('scroll');
+    const old = scroll.querySelector('.proposed');
+    const row = draft.length === 5 && scroll.querySelector(`[data-word="${draft}"]`)?.closest('tr');
+    if (old !== row) old?.classList.remove('proposed');
+    if (!row) return;
+    row.classList.add('proposed');
+    if (center && scroll.scrollHeight > scroll.clientHeight) {
+        const bounds = row.getBoundingClientRect();
+        const heading = row.closest('table').tHead.offsetHeight;
+        const middle = scroll.getBoundingClientRect().top + (heading + scroll.clientHeight) / 2;
+        scroll.scrollTop += bounds.top + bounds.height / 2 - middle;
+    }
+}
+
+function renderReport(changedWord) {
+    const rows = [...report.rows.values()];
+    if (preview) rows.push(preview.row);
+    rows.sort(compareRows);
+    const index = rows.findIndex(row => row.word === changedWord);
+    if (index >= 0 && report.updateRow?.(rows[index], rows[index + 1]?.word)) {
+        if (changedWord === draft) highlightDraft(true);
+        return;
+    }
+    report.updateRow = showSuggestions(report.list, rows, report.fallback, report.done);
+    highlightDraft(true);
+}
+
+function syncPreview() {
+    if (!report) return;
+    if (preview?.row.word === draft) return;
+    // Clearing a temporary row also invalidates its job, even if it is still queued.
+    const previous = preview;
+    preview = undefined;
+    if (draft.length === 5 && words.includes(draft) && !report.rows.has(draft)) {
+        const remaining = survivors();
+        const short = remaining.filter(isShort);
+        report.fallback = report.input.pool === 'mixed' && !short.length;
+        const targets = report.input.pool === 'long' || report.fallback ? remaining : short;
+        const patterns = new Set(targets.map(answer => feedback(draft, answer))).size;
+        preview = {row:{word:draft, patterns}};
+        if (patterns) preview.search = previewSearch(preview);
+    }
+    if (preview || previous) {
+        if (previous) $('scroll').scrollTop = 0;
+        renderReport();
+    } else highlightDraft(true);
+
+    if (previous && activeSearch && activeSearch === previous.search) cancelSearch();
+    else if (!activeSearch && tableReady) settle();
+}
+
+function previewSearch(proposal) {
+    const word = proposal.row.word;
+    return {
+        input:{...report.input, proposed:word},
+        start() {
+            showMeter(100, 0, statusButton('Stop search', () => {
+                proposal.stopped = true;
+                cancelSearch();
+            }), `Evaluation progress for ${word.toUpperCase()}`);
+        },
+        receive({rows}) {
+            if (!rows) return;
+            proposal.row = {...proposal.row, ...rows[0]};
+            renderReport(word);
+        }
+    };
+}
+
+// Keep the lookup table across jobs. A board search has priority over its draft.
 function dispatchSearch() {
-    if (!tableReady || activeSearch || !nextSearch) return;
-    activeSearch = nextSearch;
+    if (!tableReady || activeSearch) return;
+    const evaluation = preview && !preview.stopped && !preview.row.counts && preview.search;
+    activeSearch = nextSearch || evaluation || undefined;
+    if (!activeSearch) return;
     nextSearch = undefined;
     activeSearch.start();
+    highlightDraft(true);
     worker.postMessage(activeSearch.input);
 }
 
@@ -267,34 +343,34 @@ function hideMeter() {
     hint.hidden = false;
 }
 
-function showMeter(max, value, button) {
+function showMeter(max, value, button, label = 'Solver progress') {
     hint.hidden = true;
     meter.hidden = false;
     meter.max = max;
     meter.value = value;
+    meter.setAttribute('aria-label', label);
     statusArea.replaceChildren();
     if (button) statusArea.append(button);
 }
 
 // Reconcile the footer and queued board whenever a worker becomes idle.
-function clearCancelTimeout() {
-    clearTimeout(cancelTimeout);
-    cancelTimeout = undefined;
-}
-
 function settle() {
-    clearCancelTimeout();
     hideMeter();
     statusArea.replaceChildren();
-    if (nextSearch) dispatchSearch();
-    else if (interrupted) {
-        for (const graph of $('reports').querySelectorAll('.turn-graph')) graph.disabled = false;
+    dispatchSearch();
+    if (activeSearch) return;
+    if (preview?.stopped) {
+        showStatus('Evaluation stopped', statusButton('Restart evaluation', () => {
+            preview.stopped = false;
+            settle();
+        }));
+    } else if (interrupted) {
         showStatus('Search stopped', statusButton('Restart search', refresh));
     }
+    highlightDraft(true);
 }
 
 function workerFailed() {
-    clearCancelTimeout();
     worker?.terminate();
     worker = activeSearch = nextSearch = undefined;
     tableReady = false;
@@ -303,7 +379,11 @@ function workerFailed() {
 
 function startWorker() {
     tableReady = false;
-    showMeter(words.length || 1, 0);
+    if (!tableSnapshot) showMeter(words.length || 1, 0);
+    else {
+        hideMeter();
+        statusArea.replaceChildren();
+    }
     let job;
     try {
         job = new Worker('./worker.js', {type:'module'});
@@ -318,21 +398,18 @@ function startWorker() {
             meter.max = data.total;
             meter.value = data.completed;
         } else if (data.ready) {
+            if (data.snapshot) tableSnapshot = data.snapshot;
             tableReady = true;
             settle();
         } else if (data.failed) {
             workerFailed();
         } else if (data.percent !== undefined) {
-            if (!activeSearch.receive) {
-                job.postMessage({cancel:true});
-                return;
-            }
             if (data.candidates) activeSearch.receive(data);
             meter.value = data.percent;
             // The page can paint after this handler returns while the worker continues.
             job.postMessage({resume:true});
         } else {
-            activeSearch.receive?.(data);
+            activeSearch.receive(data);
             if (!data.row) {
                 activeSearch = undefined;
                 settle();
@@ -342,29 +419,36 @@ function startWorker() {
     job.onerror = job.onmessageerror = () => {
         if (worker === job) workerFailed();
     };
-}
-
-function cancelSearch(explicit) {
-    interrupted = explicit;
-    activeSearch.receive = undefined;
-    const search = activeSearch;
-    function forceStop() {
-        if (activeSearch !== search) return;
-        clearCancelTimeout();
-        worker.terminate();
-        activeSearch = undefined;
-        startWorker();
+    // Structured cloning gives the replacement its own copy while the page keeps the snapshot.
+    try {
+        job.postMessage({snapshot:tableSnapshot});
+    } catch {
+        workerFailed();
     }
-
-    // Keep the original deadline when further edits replace the queued board.
-    if (explicit) clearCancelTimeout();
-    else cancelTimeout ??= setTimeout(forceStop, 3000);
-    showStatus(explicit ? 'Canceling search…' : 'Canceling previous search…');
 }
 
-// Check the selected list before passing cached rows to the table renderer.
-function isOpeningList(rows) {
-    return Array.isArray(rows) && rows.length > 0 && rows.every(row =>
+function cancelSearch() {
+    worker.terminate();
+    activeSearch = undefined;
+    startWorker();
+}
+
+function compareWords(a, b) {
+    return Number(isShort(b)) - Number(isShort(a)) || a.localeCompare(b);
+}
+
+function compareScoredRows(a, b) {
+    return compareHistograms(a.counts, b.counts) || compareWords(a.word, b.word);
+}
+
+function compareRows(a, b) {
+    if (a.counts && b.counts) return compareScoredRows(a, b);
+    return Number(Boolean(b.counts)) - Number(Boolean(a.counts));
+}
+
+// The cache stores heuristic order so its prefix matches the live candidates.
+function isOpeningList(rows, count) {
+    return Array.isArray(rows) && rows.length >= count && rows.every(row =>
         typeof row?.word === 'string' && /^[a-z]{5}$/.test(row.word) &&
         Array.isArray(row.counts) && row.counts.every(count => Number.isSafeInteger(count) && count >= 0) &&
         row.counts.some(count => count > 0));
@@ -373,8 +457,9 @@ function isOpeningList(rows) {
 function refresh() {
     // Replace the pending board even when the new board needs no worker search.
     nextSearch = undefined;
+    report = preview = undefined;
     interrupted = false;
-    if (activeSearch) cancelSearch(false);
+    if (activeSearch) cancelSearch();
     else if (!worker) startWorker();
     else if (tableReady) statusArea.replaceChildren();
 
@@ -386,52 +471,47 @@ function refresh() {
         reports.append(element('p', solved() ? 'Solved in ' + history.length + ' guesses.' : 'Six guesses entered.', 'message'));
         return;
     }
-    const input = readSettings();
-    const opening = !history.length && openings?.[input.pool]?.[input.mode]?.[input.effort];
     const list = element('div');
     reports.append(list);
-    if (isOpeningList(opening)) {
-        showSuggestions(list, opening, false, true);
+    const clues = history.map(({word, pattern}) => ({word, pattern}));
+    const input = {clues,...readSettings()};
+    report = {list, input, rows:new Map(), fallback:false, done:false};
+    const opening = !history.length && openings?.[input.pool]?.[input.mode];
+    if (isOpeningList(opening, input.suggestions)) {
+        for (const row of opening.slice(0, input.suggestions)) report.rows.set(row.word, row);
+        report.done = true;
+        renderReport();
+        syncPreview();
         return;
     }
 
-    const pending = new Map();
-    let updateRow;
-    if (!worker) return;
-    const clues = history.map(({word, pattern}) => ({word, pattern}));
-    const search = {
-        input:{clues,...input},
+    nextSearch = {
+        input,
         start() {
-            showMeter(100, 0, statusButton('Stop search', () => cancelSearch(true)));
+            showMeter(100, 0, statusButton('Stop search', () => {
+                interrupted = true;
+                report.done = true;
+                renderReport();
+                cancelSearch();
+            }));
         },
         receive
     };
-    function compareWords(a, b) {
-        return Number(short.has(b)) - Number(short.has(a)) || a.localeCompare(b);
-    }
+    // Candidate batches can include the draft before its queued job starts.
     function receive(data) {
-        if (data.candidates || data.row) {
-            if (data.candidates) {
-                for (const r of data.candidates) pending.set(r.word, r);
-            } else {
-                pending.set(data.row.word, {...pending.get(data.row.word), ...data.row});
-            }
-            const rows = [...pending.values()].sort((a, b) => {
-                if (a.counts && b.counts) return compareHistograms(a.counts,b.counts) || compareWords(a.word, b.word);
-                if (a.counts || b.counts) return a.counts ? -1 : 1;
-                return 0; // Preserve the solver’s heuristic order for pending guesses.
-            });
-            if (data.row) {
-                const i = rows.findIndex(r => r.word === data.row.word);
-                if (updateRow?.(rows[i], rows[i + 1]?.word)) return;
-            }
-            updateRow = showSuggestions(list, rows, data.fallback, false);
-            return;
+        report.fallback = data.fallback;
+        if (data.row) {
+            const {word} = data.row;
+            report.rows.set(word, {...report.rows.get(word), ...data.row});
+        } else {
+            for (const row of data.rows ?? data.candidates) report.rows.set(row.word, row);
+            report.done = Boolean(data.rows);
+            if (preview && report.rows.has(preview.row.word)) preview = undefined;
         }
-        showSuggestions(list, data.rows, data.fallback, true);
+        renderReport(data.row?.word);
     }
-    nextSearch = search;
     dispatchSearch();
+    syncPreview();
 }
 
 function updateBoard() {
@@ -472,7 +552,7 @@ document.addEventListener('keydown', event => {
     }
 });
 function readSettings() {
-    return {pool:pool.value, mode:mode.value, effort:effort.valueAsNumber};
+    return {pool:pool.value, mode:mode.value, effort:effort.valueAsNumber, suggestions:suggestions.valueAsNumber};
 }
 
 effort.value = String(DEFAULT_EFFORT);
@@ -483,15 +563,21 @@ try {
         if (['mixed', 'short', 'long'].includes(saved.pool)) pool.value = saved.pool;
         if (['normal', 'hard', 'strict'].includes(saved.mode)) mode.value = saved.mode;
         else if (typeof saved.hard === 'boolean') mode.value = saved.hard ? 'hard' : 'normal';
-        if (Number.isInteger(saved.effort) && saved.effort >= Number(effort.min) && saved.effort <= Number(effort.max)) {
-            effort.value = String(saved.effort);
+        for (const slider of [effort, suggestions]) {
+            const value = saved[slider.name];
+            if (Number.isInteger(value) && value >= Number(slider.min) && value <= Number(slider.max)) {
+                slider.valueAsNumber = value;
+            }
         }
     }
 } catch { /* Continue with the defaults when storage cannot be read. */ }
 
-const updateEffort = () => { $('effort-value').value = effort.value; };
-updateEffort();
-effort.oninput = updateEffort;
+for (const slider of [effort, suggestions]) {
+    const output = $(slider.id + '-value');
+    const update = () => { output.value = slider.value; };
+    update();
+    slider.oninput = update;
+}
 settings.onchange = () => {
     try {
         localStorage.setItem('settings', JSON.stringify(readSettings()));
@@ -503,6 +589,6 @@ startWorker();
 const [solver, cache] = await Promise.all([loadSolver(),
     fetch('openings.json', {signal:AbortSignal.timeout(5000)})
         .then(r => r.ok ? r.json() : null).catch(() => null)]);
-({words, short, feedback, filterAnswers} = solver);
+({words, isShort, feedback, filterAnswers} = solver);
 openings = cache?.modes;
 updateBoard();

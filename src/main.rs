@@ -1,8 +1,9 @@
 mod cli;
 use std::io::{self, BufRead, IsTerminal, Write};
+use std::path::Path;
 use wordle_patterns::tail::Mode;
 use wordle_patterns::{
-    Dictionary, GREEN, Hints, LetterScreen, PLACES, Pool, Word, openings, parse, tail,
+    Dictionary, GREEN, Hints, LetterScreen, PLACES, Pool, Word, openings, parse, select_pool, tail,
 };
 struct Turn {
     row: String,
@@ -36,45 +37,24 @@ fn show_suggestions(
     start: Option<usize>,
 ) {
     let pool = options.pool;
-    let short: Vec<_> = answers.iter().copied().filter(|&w| d.short()[w]).collect();
-    let targets = match pool {
-        Pool::Long => answers,
-        Pool::Mixed if short.is_empty() => answers,
-        _ => &short,
-    };
+    let (guesses, targets, fallback) = select_pool(d, pool, guesses, answers);
     println!("{} ({} answers)", pool.name(), targets.len());
     if targets.is_empty() {
         println!("No short-list answers remain.");
         return;
     }
-    if pool == Pool::Mixed && short.is_empty() {
+    if fallback {
         println!("Shortlist exhausted. Scoring long-list survivors.");
     }
 
-    let short_guesses;
-    let guesses = if pool == Pool::Short {
-        short_guesses = guesses
-            .iter()
-            .copied()
-            .filter(|&w| d.short()[w])
-            .collect::<Vec<_>>();
-        &short_guesses
-    } else {
-        guesses
-    };
-    let mode = if options.hard {
-        Mode::Hard
-    } else {
-        Mode::Normal
-    };
-    let mut search = tail::TailSearch::new(d, mode, options.effort);
+    let mut search = tail::TailSearch::new(d, options.mode, options.effort);
     let rows = match start {
         Some(guess) if turns_played == 0 => vec![search.start(guesses, targets, guess)],
-        _ => search.suggestions(guesses, targets),
+        _ => search.suggestions_with_progress(guesses, targets, options.suggestions, |_| {}),
     };
     for result in rows {
         let word = std::str::from_utf8(&d.words()[result.guess]).unwrap();
-        let marker = if d.short()[result.guess] { "*" } else { " " };
+        let marker = if d.is_short(result.guess) { "*" } else { " " };
         let total: usize = result
             .counts
             .iter()
@@ -105,8 +85,12 @@ fn render_row(line: &str, word: Word, pattern: u8) -> String {
     format!("{colored}     ")
 }
 
-fn mode_name(hard: bool) -> &'static str {
-    if hard { "hard" } else { "regular" }
+fn mode_name(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Normal => "normal",
+        Mode::Hard => "hard",
+        Mode::Strict => "strict",
+    }
 }
 
 fn run() -> Result<(), String> {
@@ -118,7 +102,15 @@ fn run() -> Result<(), String> {
     };
     let d = Dictionary::load();
     if options.web_openings {
-        return openings::write(&d, options.effort, io::stdout().lock()).map_err(|e| e.to_string());
+        return openings::update(
+            &d,
+            Path::new("openings.json"),
+            options.pool,
+            options.mode,
+            options.effort,
+            options.suggestions,
+            options.progress,
+        );
     }
     let all: Vec<_> = (0..d.words().len()).collect();
     let mut history: Vec<Turn> = Vec::new();
@@ -130,17 +122,17 @@ fn run() -> Result<(), String> {
     let mut auto_suggest = start.is_some();
     println!(
         "Dictionaries: {} short, {} long.",
-        d.short().iter().filter(|&&short| short).count(),
+        d.short_count(),
         all.len()
     );
     println!(
         "Mode: {}, {}.",
         options.pool.name(),
-        mode_name(options.hard)
+        mode_name(options.mode)
     );
     println!("Enter feedback (GREEN, .yellow, gray), or press Return to enable suggestions.");
     println!(
-        "Commands: $short, $long, $mixed, $hard (toggle), $effort N, $start WORD, $undo, $reset."
+        "Commands: $short, $mixed, $long, $normal, $hard, $strict, $suggestions N, $effort N, $start WORD, $undo, $reset."
     );
     if start.is_some() {
         show_suggestions(&d, &options, &all, &all, 0, start);
@@ -175,25 +167,39 @@ fn run() -> Result<(), String> {
                 println!(
                     "Mode: {}, {}.",
                     options.pool.name(),
-                    mode_name(options.hard)
+                    mode_name(options.mode)
                 );
             }
-            "$hard" => {
-                options.hard = !options.hard;
+            "$normal" | "$hard" | "$strict" => {
+                options.mode = match input {
+                    "$normal" => Mode::Normal,
+                    "$hard" => Mode::Hard,
+                    _ => Mode::Strict,
+                };
                 println!(
                     "Mode: {}, {}.",
                     options.pool.name(),
-                    mode_name(options.hard)
+                    mode_name(options.mode)
                 );
             }
-            _ if input.split_whitespace().next() == Some("$effort") => {
-                let mut values = input.split_whitespace().skip(1);
-                let effort = values.next().and_then(|value| value.parse().ok());
-                if let (Some(effort), None) = (effort, values.next()) {
-                    options.effort = effort;
-                    println!("Effort: {effort}.");
+            _ if matches!(
+                input.split_whitespace().next(),
+                Some("$effort" | "$suggestions")
+            ) =>
+            {
+                let mut values = input.split_whitespace();
+                let command = values.next().unwrap();
+                let count = values.next().and_then(|value| value.parse().ok());
+                if let (Some(count), None) = (count, values.next()) {
+                    if command == "$effort" {
+                        options.effort = count;
+                        println!("Effort: {count}.");
+                    } else {
+                        options.suggestions = count;
+                        println!("Suggestions: {count}.");
+                    }
                 } else {
-                    println!("Usage: $effort N (positive integer)");
+                    println!("Usage: {command} N (positive integer)");
                     continue;
                 }
             }
@@ -230,7 +236,7 @@ fn run() -> Result<(), String> {
             }
             _ if input.starts_with('$') => {
                 println!(
-                    "Unknown command. Use $short, $long, $mixed, $hard, $effort N, $start WORD, $undo, or $reset."
+                    "Unknown command. Use $short, $mixed, $long, $normal, $hard, $strict, $suggestions N, $effort N, $start WORD, $undo, or $reset."
                 );
                 continue;
             }
@@ -243,7 +249,7 @@ fn run() -> Result<(), String> {
                     println!("Invalid row. Example: aR.isE");
                     continue;
                 };
-                let Ok(guess) = d.words().binary_search(&word) else {
+                let Some(guess) = d.word_id(&word) else {
                     println!("Unknown word.");
                     continue;
                 };
@@ -268,7 +274,7 @@ fn run() -> Result<(), String> {
                     .copied()
                     .filter(|&w| d.allows_guess(&hints, w))
                     .collect();
-                let short_count = answers.iter().filter(|&&w| d.short()[w]).count();
+                let short_count = d.short_prefix(&answers).len();
                 start = None;
                 history.push(Turn {
                     row: render_row(&line, word, pattern),
@@ -289,16 +295,16 @@ fn run() -> Result<(), String> {
             }
         }
 
-        // Undo restores both snapshots. Regular mode always uses the original guess list.
+        // Undo restores both snapshots; strict guesses match every recorded clue.
         if auto_suggest
             && history.len() < 6
             && history.last().is_none_or(|turn| turn.pattern != GREEN)
         {
             let answers = history.last().map_or(&all, |turn| &turn.answers);
-            let guesses = if options.hard {
-                history.last().map_or(&all, |turn| &turn.hard_guesses)
-            } else {
-                &all
+            let guesses = match options.mode {
+                Mode::Normal => &all,
+                Mode::Hard => history.last().map_or(&all, |turn| &turn.hard_guesses),
+                Mode::Strict => answers,
             };
             show_suggestions(&d, &options, guesses, answers, history.len(), start);
         }

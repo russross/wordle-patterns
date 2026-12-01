@@ -24,6 +24,28 @@ impl Pool {
     }
 }
 
+// Both interfaces select guesses and answers from the same ordered survivors.
+pub fn select_pool<'a>(
+    dictionary: &Dictionary,
+    pool: Pool,
+    legal: &'a [usize],
+    answers: &'a [usize],
+) -> (&'a [usize], &'a [usize], bool) {
+    let short_answers = dictionary.short_prefix(answers);
+    let fallback = pool == Pool::Mixed && short_answers.is_empty();
+    let targets = if pool == Pool::Long || fallback {
+        answers
+    } else {
+        short_answers
+    };
+    let guesses = if pool == Pool::Short {
+        dictionary.short_prefix(legal)
+    } else {
+        legal
+    };
+    (guesses, targets, fallback)
+}
+
 pub type Word = [u8; 5];
 pub const GREEN: u8 = 242;
 pub const PLACES: [u8; 5] = [81, 27, 9, 3, 1];
@@ -173,10 +195,9 @@ pub fn parse(row: &str) -> Option<(Word, u8)> {
 #[derive(Clone)]
 pub struct Dictionary {
     words: Arc<[Word]>,
-    short: Arc<[bool]>,
+    short_count: usize,
     letters: Arc<[u64]>,
     patterns: Arc<OnceLock<Box<[u8]>>>,
-    columns: Arc<[usize]>,
 }
 
 fn words(data: &str) -> Vec<Word> {
@@ -194,13 +215,27 @@ impl Dictionary {
         &self.words
     }
 
-    pub fn short(&self) -> &[bool] {
-        &self.short
+    pub fn short_count(&self) -> usize {
+        self.short_count
     }
 
-    // Dictionary IDs are alphabetical within each membership group.
-    fn word_order(&self, guess: usize) -> (bool, usize) {
-        (!self.short[guess], guess)
+    pub fn is_short(&self, id: usize) -> bool {
+        id < self.short_count
+    }
+
+    /// Returns the short words from a list of IDs in ascending order.
+    pub fn short_prefix<'a>(&self, ids: &'a [usize]) -> &'a [usize] {
+        &ids[..ids.partition_point(|&id| self.is_short(id))]
+    }
+
+    pub fn word_id(&self, word: &Word) -> Option<usize> {
+        let (short, extra) = self.words.split_at(self.short_count);
+        short.binary_search(word).ok().or_else(|| {
+            extra
+                .binary_search(word)
+                .ok()
+                .map(|id| self.short_count + id)
+        })
     }
 
     pub fn load() -> Self {
@@ -211,31 +246,30 @@ impl Dictionary {
 
     fn metadata() -> Self {
         static SHARED: LazyLock<Dictionary> = LazyLock::new(|| {
-            let mut long = words(include_str!("../words.txt"));
-            long.sort_unstable();
-            let mut short = vec![false; long.len()];
-            for word in words(include_str!("../short.txt")) {
-                short[long.binary_search(&word).expect("short word in dictionary")] = true;
-            }
-            Dictionary::new(long, short)
+            let dictionary = Dictionary::new(words(include_str!("../words.txt")));
+            assert!(
+                dictionary.short_count < dictionary.words.len(),
+                "missing dictionary sort boundary"
+            );
+            dictionary
         });
         SHARED.clone()
     }
 
-    fn new(words: Vec<Word>, short: Vec<bool>) -> Self {
-        // Score short answers densely even though their dictionary IDs are interleaved.
-        // Place long-only answers after the short list within each row.
-        let short_count = short.iter().filter(|&&member| member).count();
-        let mut next = [0, short_count];
-        let columns = short
-            .iter()
-            .map(|&is_short| {
-                let cursor = &mut next[usize::from(!is_short)];
-                let column = *cursor;
-                *cursor += 1;
-                column
-            })
-            .collect();
+    fn new(words: Vec<Word>) -> Self {
+        // Both runs are sorted. The first descending pair ends the short list.
+        let short_count = words
+            .windows(2)
+            .position(|pair| pair[0] > pair[1])
+            .map_or(words.len(), |index| index + 1);
+        let (short, extra) = words.split_at(short_count);
+        assert!(
+            [short, extra]
+                .into_iter()
+                .all(|run| run.windows(2).all(|pair| pair[0] < pair[1])),
+            "dictionary runs must be strictly increasing"
+        );
+
         // Letter presence uses the same dictionary IDs as the words.
         let letters = words
             .iter()
@@ -249,9 +283,8 @@ impl Dictionary {
         Self {
             words: words.into(),
             letters,
-            short: short.into(),
+            short_count,
             patterns: Arc::default(),
-            columns,
         }
     }
 
@@ -278,9 +311,8 @@ impl Dictionary {
         if !word.iter().all(u8::is_ascii_lowercase) {
             return Err("Start word must be five letters.".into());
         }
-        self.words
-            .binary_search(&word)
-            .map_err(|_| format!("Unknown start word '{lowercase}'."))
+        self.word_id(&word)
+            .ok_or_else(|| format!("Unknown start word '{lowercase}'."))
     }
 
     fn prepare(&self) {
@@ -290,16 +322,13 @@ impl Dictionary {
     fn prepare_with_progress(&self, progress: fn(usize)) {
         self.patterns.get_or_init(|| {
             let width = self.words.len();
-            // Keep answer words and presence masks together in table column order.
-            let mut answers = vec![([0; 5], 0); width];
-            for ((&word, &letters), &column) in self
+            // Both axes use dictionary IDs, so short answers occupy the start of each row.
+            let answers: Vec<_> = self
                 .words
                 .iter()
                 .zip(self.letters.iter())
-                .zip(self.columns.iter())
-            {
-                answers[column] = (word, letters as u32);
-            }
+                .map(|(&word, &letters)| (word, letters as u32))
+                .collect();
             let mut table = vec![0; width * width];
             for (guess_id, row) in table.chunks_exact_mut(width).enumerate() {
                 let guess = self.words[guess_id];
@@ -396,7 +425,7 @@ impl Dictionary {
     }
 
     pub fn pattern(&self, guess: usize, answer: usize) -> u8 {
-        self.row(guess)[self.columns[answer]]
+        self.row(guess)[answer]
     }
 
     fn ranked(&self, legal: &[usize], answers: &[usize], limit: usize) -> Vec<Suggestion> {
@@ -419,7 +448,6 @@ impl Dictionary {
         Count: Copy + From<u8> + Into<u64> + AddAssign,
     {
         let mut best = BinaryHeap::new();
-        let columns: Vec<_> = answers.iter().map(|&answer| self.columns[answer]).collect();
         for &guess in legal {
             let row = self.row(guess);
             let mut buckets = [Count::from(0); GREEN as usize + 1];
@@ -427,8 +455,8 @@ impl Dictionary {
 
             // All-green outcomes are solved. Each other bucket adds 2k+1
             // to the squared score when it grows from k to k+1.
-            for &column in &columns {
-                let pattern = row[column];
+            for &answer in answers {
+                let pattern = row[answer];
                 let size = &mut buckets[usize::from(pattern)];
                 let previous = (*size).into();
                 distinct += usize::from(previous == 0);
@@ -441,8 +469,8 @@ impl Dictionary {
                 continue;
             }
 
-            // The heap exposes the worst retained guess, including both word tie-breaks.
-            let rank = (Reverse(distinct), squares, self.word_order(guess));
+            // IDs break ties short-first, then alphabetically within each run.
+            let rank = (Reverse(distinct), squares, guess);
             if best.len() < limit {
                 best.push(rank);
             } else if let Some(mut worst) = best.peek_mut()
@@ -453,7 +481,7 @@ impl Dictionary {
         }
         best.into_sorted_vec()
             .into_iter()
-            .map(|(Reverse(patterns), _, (_, guess))| Suggestion { guess, patterns })
+            .map(|(Reverse(patterns), _, guess)| Suggestion { guess, patterns })
             .collect()
     }
 }
@@ -477,10 +505,12 @@ mod tests {
 
     #[test]
     fn feedback_cache_shares_rows_and_preserves_all_patterns() {
-        let d = Dictionary::new(
-            words("array\ncivic\neerie\nslate\nsheep\nwheel\nsells"),
-            vec![false, true, false, false, true, true, false],
-        );
+        let d = Dictionary::new(words("civic\nsheep\nwheel\narray\neerie\nsells\nslate"));
+        assert_eq!(d.short_count(), 3);
+        assert_eq!(d.short_prefix(&[0, 2, 3, 6]), &[0, 2]);
+        assert_eq!(d.word_id(b"wheel"), Some(2));
+        assert_eq!(d.word_id(b"array"), Some(3));
+        assert_eq!(d.word_id(b"crane"), None);
         let other = d.clone();
         d.prepare();
         assert_eq!(d.patterns.get().unwrap().len(), 49);
@@ -527,7 +557,11 @@ mod tests {
 
     #[test]
     fn balanced_buckets_win_before_word_order() {
-        let dictionary = Dictionary::new(words("adorn bosom brood cloak coupe crowd doing droit erode evoke floss lofty lousy mambo modal nylon polka polyp prior rouse shone snout tarot tower".replace(' ', "\n").as_str()),vec![true;24]);
+        let dictionary = Dictionary::new(words(
+            "adorn bosom brood cloak coupe crowd doing droit erode evoke floss lofty lousy mambo modal nylon polka polyp prior rouse shone snout tarot tower"
+                .replace(' ', "\n")
+                .as_str(),
+        ));
         dictionary.prepare();
         let ids: Vec<_> = (0..24).collect();
         // Check each cutoff against a full sort of independently counted partitions.
@@ -559,7 +593,7 @@ mod tests {
 
     #[test]
     fn an_immediate_solve_breaks_a_tie_between_identical_splits() {
-        let dictionary = Dictionary::new(words("abhor\nslosh\nslush\nslyly"), vec![true; 4]);
+        let dictionary = Dictionary::new(words("abhor\nslosh\nslush\nslyly"));
         dictionary.prepare();
 
         // Both guesses uniquely identify each answer, but SLOSH can solve immediately.
@@ -570,15 +604,12 @@ mod tests {
     #[test]
     fn baseline_counts_one_solve_per_turn_in_a_forced_family() {
         // Every legal guess can peel only its own answer from this family.
-        let d = Dictionary::new(
-            words("light\nmight\nnight\nright\nsight"),
-            vec![false, true, false, true, true],
-        );
+        let d = Dictionary::new(words("might\nright\nsight\nlight\nnight"));
         d.prepare();
         let ids = [0, 1, 2, 3, 4];
         let rows = d.ranked(&ids, &ids, ids.len());
         assert_eq!(rows.len(), 5);
-        let order = [1, 3, 4, 0, 2];
+        let order = [0, 1, 2, 3, 4];
         assert!(rows.iter().map(|row| row.guess).eq(order));
         let choices = tail::TailSearch::new(&d, tail::Mode::Hard, std::num::NonZeroUsize::MIN)
             .suggestions(&ids, &ids);

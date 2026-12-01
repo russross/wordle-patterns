@@ -13,7 +13,7 @@ pub struct Choice {
 }
 
 type Board = (Option<Vec<usize>>, Vec<usize>);
-const DISPLAY_TARGET: usize = 20;
+const DEFAULT_SUGGESTIONS: NonZeroUsize = NonZeroUsize::new(10).unwrap();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -69,7 +69,7 @@ impl<'a> TailSearch<'a> {
     pub fn start(&mut self, legal: &[usize], answers: &[usize], guess: usize) -> Choice {
         let mut walk = Walk::default();
         walk.evaluate(self, legal.into(), answers, guess, None, None);
-        while walk.step(self) {}
+        while walk.step(self, &mut |_, _, _, _| {}) {}
         Choice {
             guess,
             counts: walk.result.unwrap(),
@@ -77,28 +77,71 @@ impl<'a> TailSearch<'a> {
     }
 
     pub fn suggestions(&mut self, legal: &[usize], answers: &[usize]) -> Vec<Choice> {
-        self.suggestions_with_progress(legal, answers, |_| {})
+        self.suggestions_with_progress(legal, answers, DEFAULT_SUGGESTIONS, |_| {})
     }
 
     pub fn suggestions_with_progress(
         &mut self,
         legal: &[usize],
         answers: &[usize],
+        suggestions: NonZeroUsize,
         mut preview: impl FnMut(&Choice),
     ) -> Vec<Choice> {
-        let mut job = self.plan(legal.into(), answers.to_vec(), false);
+        let mut job = self.plan(legal.into(), answers.to_vec(), suggestions, false);
         while job.advance(self, &mut preview).is_some() {}
         job.rows
     }
 
-    pub(crate) fn plan(&mut self, legal: Rc<[usize]>, answers: Vec<usize>, watch: bool) -> Job {
-        let limit = self.shortlist.get().max(DISPLAY_TARGET);
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn opening_suggestions(
+        &mut self,
+        legal: &[usize],
+        answers: &[usize],
+        suggestions: NonZeroUsize,
+        mut progress: impl FnMut(usize, usize, usize, usize, usize, usize),
+    ) -> Vec<Choice> {
+        let mut job = self.plan(legal.into(), answers.to_vec(), suggestions, false);
+        let mut rows = Vec::new();
+        while job
+            .advance_with_progress(self, |row| rows.push(row.clone()), &mut progress)
+            .is_some()
+        {}
+        rows
+    }
+
+    pub(crate) fn plan(
+        &mut self,
+        legal: Rc<[usize]>,
+        answers: Vec<usize>,
+        suggestions: NonZeroUsize,
+        watch: bool,
+    ) -> Job {
         let candidates = match answers.as_slice() {
             [] => Vec::new(),
             &[guess] => vec![Suggestion { guess, patterns: 1 }],
-            _ => self.dictionary.ranked(&legal, &answers, limit),
+            _ => self.dictionary.ranked(&legal, &answers, suggestions.get()),
         };
+        Self::plan_candidates(legal, answers, candidates, watch)
+    }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn plan_guess(&self, legal: Legal, answers: Vec<usize>, guess: usize) -> Job {
+        // A proposed guess can be outside the continuation pool or produce just one pattern.
+        let mut seen = [false; GREEN as usize + 1];
+        for &answer in &answers {
+            seen[usize::from(self.dictionary.pattern(guess, answer))] = true;
+        }
+        let patterns = seen.into_iter().filter(|&present| present).count();
+        let candidates = vec![Suggestion { guess, patterns }];
+        Self::plan_candidates(legal, answers, candidates, true)
+    }
+
+    fn plan_candidates(
+        legal: Legal,
+        answers: Vec<usize>,
+        candidates: Vec<Suggestion>,
+        watch: bool,
+    ) -> Job {
         // Allocate each root guess a share of progress proportional to its pattern count.
         let total: usize = candidates.iter().map(|r| r.patterns).sum();
         let mut completed = 0;
@@ -174,8 +217,35 @@ impl Job {
         search: &mut TailSearch,
         mut preview: impl FnMut(&Choice),
     ) -> Option<f64> {
+        self.advance_with_progress(search, &mut preview, &mut |_, _, _, _, _, _| {})
+    }
+
+    fn advance_with_progress(
+        &mut self,
+        search: &mut TailSearch,
+        mut preview: impl FnMut(&Choice),
+        progress: &mut impl FnMut(usize, usize, usize, usize, usize, usize),
+    ) -> Option<f64> {
         loop {
-            if !self.walk.step(search) {
+            let root = self
+                .current
+                .as_ref()
+                .map(|(guess, _)| (self.rows.len(), guess.guess));
+            if !self
+                .walk
+                .step(search, &mut |group_index, group_count, index, guess| {
+                    if let Some((root_index, root_guess)) = root {
+                        progress(
+                            root_index,
+                            root_guess,
+                            group_index,
+                            group_count,
+                            index,
+                            guess,
+                        );
+                    }
+                })
+            {
                 if let Some((guess, share)) = self.current.take() {
                     let choice = Choice {
                         guess: guess.guess,
@@ -198,13 +268,8 @@ impl Job {
                     );
                     self.current = Some((guess, share));
                 } else {
-                    let dictionary = search.dictionary;
                     self.rows.sort_by(|a, b| {
-                        compare(&a.counts, &b.counts).then_with(|| {
-                            dictionary
-                                .word_order(a.guess)
-                                .cmp(&dictionary.word_order(b.guess))
-                        })
+                        compare(&a.counts, &b.counts).then_with(|| a.guess.cmp(&b.guess))
                     });
                     return None;
                 }
@@ -265,7 +330,7 @@ impl Walk {
         let row = d.row(guess);
         let mut sizes = [0usize; GREEN as usize + 1];
         for &answer in answers {
-            sizes[usize::from(row[d.columns[answer]])] += 1;
+            sizes[usize::from(row[answer])] += 1;
         }
 
         let mut counts = vec![sizes[usize::from(GREEN)]];
@@ -293,7 +358,7 @@ impl Walk {
             }
         }
         for &answer in answers {
-            let pattern = usize::from(row[d.columns[answer]]);
+            let pattern = usize::from(row[answer]);
             if pattern != usize::from(GREEN) && sizes[pattern] > 1 {
                 groups[indices[pattern]].1.push(answer);
             }
@@ -341,9 +406,21 @@ impl Walk {
         });
     }
 
-    fn step(&mut self, search: &mut TailSearch) -> bool {
+    fn step(
+        &mut self,
+        search: &mut TailSearch,
+        progress: &mut impl FnMut(usize, usize, usize, usize),
+    ) -> bool {
+        // The root group iterator has already advanced to the active feedback group.
+        let group = match self.stack.as_slice() {
+            [
+                Frame::Groups { groups, n, .. },
+                Frame::Add(_),
+                Frame::Guesses { .. },
+            ] => Some((*n - groups.len(), *n)),
+            _ => None,
+        };
         // Consume a returned histogram before moving the parent iterator.
-        let dictionary = search.dictionary;
         let Some(frame) = self.stack.last_mut() else {
             return false;
         };
@@ -368,11 +445,7 @@ impl Walk {
                 if let Some(counts) = self.result.take()
                     && best.as_ref().is_none_or(|old| {
                         compare(&counts, &old.counts)
-                            .then_with(|| {
-                                dictionary
-                                    .word_order(guess)
-                                    .cmp(&dictionary.word_order(old.guess))
-                            })
+                            .then_with(|| guess.cmp(&old.guess))
                             .is_lt()
                     })
                 {
@@ -454,16 +527,15 @@ impl Walk {
                         ];
                         let len = if bound[2] == 0 { 2 } else { 3 };
                         !compare(&bound[..len], &old.counts)
-                            .then_with(|| {
-                                dictionary
-                                    .word_order(guess)
-                                    .cmp(&dictionary.word_order(old.guess))
-                            })
+                            .then_with(|| guess.cmp(&old.guess))
                             .is_lt()
                     })
                 {
                     self.finish(child);
                     return true;
+                }
+                if let Some((group_index, group_count)) = group {
+                    progress(group_index, group_count, *n - guesses.len() - 1, guess);
                 }
                 let (legal, answers, best) = (legal.clone(), answers.clone(), best.clone());
                 self.stack.push(Frame::Consider(guess, child));
@@ -507,19 +579,17 @@ mod tests {
 
     #[test]
     fn every_root_guess_is_scored_once_at_selected_effort() {
-        let d = Dictionary::new(
-            words("batch\ncatch\nchamp\nhatch\nmatch\npatch"),
-            vec![true; 6],
-        );
+        let d = Dictionary::new(words("batch\ncatch\nchamp\nhatch\nmatch\npatch"));
         d.prepare();
         let legal = [0, 1, 2, 3, 4, 5];
         let answers = [0, 1, 3, 4, 5];
         for width in [1, 2, 6] {
             let effort = NonZeroUsize::new(width).unwrap();
-            let roots = d.ranked(&legal, &answers, legal.len());
+            let suggestions = NonZeroUsize::new(3).unwrap();
+            let roots = d.ranked(&legal, &answers, suggestions.get());
             let mut search = TailSearch::new(&d, Mode::Normal, effort);
             let mut previews = Vec::new();
-            let rows = search.suggestions_with_progress(&legal, &answers, |choice| {
+            let rows = search.suggestions_with_progress(&legal, &answers, suggestions, |choice| {
                 previews.push(choice.clone())
             });
             assert!(
@@ -528,7 +598,7 @@ mod tests {
                     .map(|c| c.guess)
                     .eq(roots.iter().map(|r| r.guess))
             );
-            assert_eq!(rows.len(), legal.len());
+            assert_eq!(rows.len(), suggestions.get());
             for choice in previews {
                 let expected =
                     TailSearch::new(&d, Mode::Normal, effort).start(&legal, &answers, choice.guess);
@@ -538,32 +608,65 @@ mod tests {
     }
 
     #[test]
+    fn opening_progress_reports_root_and_first_continuation() {
+        let d = Dictionary::new(words("batch\ncatch\nhatch\nmatch\npatch"));
+        d.prepare();
+        let legal = [0, 1, 2, 3, 4];
+        let count = NonZeroUsize::new(3).unwrap();
+        let roots = d.ranked(&legal, &legal, count.get());
+        let mut events = Vec::new();
+        let rows = TailSearch::new(&d, Mode::Normal, count).opening_suggestions(
+            &legal,
+            &legal,
+            count,
+            |root_index, root, group_index, group_count, child_index, child| {
+                events.push((
+                    root_index,
+                    root,
+                    group_index,
+                    group_count,
+                    child_index,
+                    child,
+                ));
+            },
+        );
+        assert_eq!(rows.len(), 3);
+        assert!(!events.is_empty());
+        for (root_index, root, group_index, group_count, child_index, child) in events {
+            assert_eq!(root, roots[root_index].guess);
+            let groups: std::collections::HashSet<_> = legal
+                .iter()
+                .map(|&answer| d.pattern(root, answer))
+                .filter(|&pattern| pattern != GREEN)
+                .collect();
+            assert_eq!(group_count, groups.len());
+            assert!((1..=group_count).contains(&group_index));
+            assert!(child_index < count.get());
+            assert!(legal.contains(&child));
+        }
+    }
+
+    #[test]
     fn one_candidate_uses_the_baseline_choice() {
         // An answer guess can only peel one word off the family. CHAMP distinguishes
         // three remaining initials at once and has no direct hit.
-        let d = Dictionary::new(
-            words("batch\ncatch\nchamp\nhatch\nmatch\npatch"),
-            vec![true, true, false, true, true, true],
-        );
+        let d = Dictionary::new(words("batch\ncatch\nhatch\nmatch\npatch\nchamp"));
         d.prepare();
-        let answers = [0, 1, 3, 4, 5];
+        let answers = [0, 1, 2, 3, 4];
         let legal = [0, 1, 2, 3, 4, 5];
         let baseline = d.ranked(&legal, &answers, 1)[0].guess;
         let choice = TailSearch::new(&d, Mode::Hard, NonZeroUsize::MIN)
             .suggestions(&legal, &answers)
             .remove(0);
         assert_eq!(choice.guess, baseline);
-        assert_eq!(choice.guess, 2);
+        assert_eq!(choice.guess, 5);
         assert_eq!(choice.counts.iter().sum::<usize>(), answers.len());
         assert!(choice.counts.len() < answers.len());
     }
 
     #[test]
     fn strict_search_excludes_probes_at_the_root_and_in_feedback_groups() {
-        let d = Dictionary::new(
-            words("batch\ncatch\nchamp\nhatch\nmatch\npatch\nreeds"),
-            vec![true; 7],
-        );
+        let d = Dictionary::new(words("batch\ncatch\nchamp\nhatch\nmatch\npatch\nreeds"));
         d.prepare();
         let answers = [0, 1, 3, 4, 5, 6];
         let mut search = TailSearch::new(&d, Mode::Strict, NonZeroUsize::MIN);
