@@ -307,7 +307,7 @@ function previewSearch(proposal) {
             }), `Evaluation progress for ${word.toUpperCase()}`);
         },
         receive({rows, effort}) {
-            if (effort !== undefined) board.effort = effort;
+            if (effort !== undefined && !board.cachedOpening) board.effort = effort;
             if (!rows) return;
             proposal.row = {...proposal.row, ...rows[0]};
             renderReport(word);
@@ -481,6 +481,7 @@ function refresh() {
     report = {list, input, rows:new Map(), fallback:false, done:false};
     const opening = !history.length && openings?.[input.pool]?.[input.mode];
     if (isOpeningList(opening, input.suggestions)) {
+        report.cachedOpening = true;
         for (const row of opening.slice(0, input.suggestions)) report.rows.set(row.word, row);
         report.done = true;
         renderReport();

@@ -3,7 +3,7 @@
 use crate::{
     Dictionary, Hints, LETTER_BITS, LetterScreen, Pool, Word, feedback, select_pool,
     tail::{Choice, Job, Mode, TailSearch},
-    timing::effort_for,
+    timing::{RootTiming, effort_for, opening_effort_for},
 };
 use std::{cell::RefCell, num::NonZeroUsize, sync::LazyLock};
 
@@ -101,7 +101,8 @@ extern "C" fn suggest(
     let d = &*DICTIONARY;
     let mut answers: Vec<_> = (0..d.words.len()).collect();
     let mut legal = answers.clone();
-    CLUES.with_borrow_mut(|rows| {
+    let opening = CLUES.with_borrow_mut(|rows| {
+        let opening = rows.is_empty();
         for (id, pattern) in rows.drain(..) {
             let guess = d.words[id];
             let screen = LetterScreen::new(guess, pattern);
@@ -114,6 +115,7 @@ extern "C" fn suggest(
                 }
             }
         }
+        opening
     });
     if mode == Mode::Strict {
         legal.clone_from(&answers);
@@ -128,12 +130,19 @@ extern "C" fn suggest(
     };
     let (legal, answers, fallback) = select_pool(d, pool, &legal, &answers);
 
-    // A draft with a remembered width skips ranking the board again. If the
-    // board search stopped before planning finished, select its width here.
-    let proposed = (proposed < d.words.len()).then_some(proposed);
-    let (job, effort) = if let (Some(guess), Some(effort)) = (proposed, NonZeroUsize::new(effort)) {
+    // A draft without a board effort is a fresh one-root search. Its own
+    // feedback partition supplies the estimate even when openings are cached.
+    let (job, effort) = if proposed < d.words.len() {
+        let root = RootTiming::for_guess(d, proposed, answers);
+        let effort = NonZeroUsize::new(effort).unwrap_or_else(|| {
+            if opening {
+                opening_effort_for(pool, mode, answers.len(), root, seconds)
+            } else {
+                effort_for(mode, legal.len(), answers.len(), &[root], seconds)
+            }
+        });
         (
-            Job::plan_guess(d, legal.into(), answers.to_vec(), guess),
+            Job::plan_guess(legal.into(), answers.to_vec(), proposed, root.patterns()),
             effort,
         )
     } else {
@@ -144,12 +153,11 @@ extern "C" fn suggest(
             NonZeroUsize::new(suggestions).unwrap(),
             true,
         );
-        let patterns: Vec<_> = job.candidates().map(|(_, count)| count).collect();
-        let effort = effort_for(mode, legal.len(), answers.len(), &patterns, seconds);
-        let job = match proposed {
-            Some(guess) => Job::plan_guess(d, legal.into(), answers.to_vec(), guess),
-            None => job,
-        };
+        let roots: Vec<_> = job
+            .candidates()
+            .map(|(guess, _)| RootTiming::for_guess(d, guess, answers))
+            .collect();
+        let effort = effort_for(mode, legal.len(), answers.len(), &roots, seconds);
         (job, effort)
     };
     let search = TailSearch::new(d, mode, effort);

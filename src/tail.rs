@@ -171,17 +171,11 @@ impl Job {
 
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn plan_guess(
-        dictionary: &Dictionary,
         legal: Legal,
         answers: Vec<usize>,
         guess: usize,
+        patterns: usize,
     ) -> Job {
-        // A proposed guess can be outside the continuation pool or produce just one pattern.
-        let mut seen = [false; GREEN as usize + 1];
-        for &answer in &answers {
-            seen[usize::from(dictionary.pattern(guess, answer))] = true;
-        }
-        let patterns = seen.into_iter().filter(|&present| present).count();
         let candidates = vec![Suggestion { guess, patterns }];
         Self::plan_candidates(legal, answers, candidates, true)
     }
