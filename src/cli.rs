@@ -19,7 +19,8 @@ Scoring:
             Minimize counts of the longest games first.
             Use --effort 1 to follow the top heuristic guess at each step.
   Rank by most feedback buckets, then smallest sum of
-  squared bucket sizes excluding all-green outcomes. Prefer short-list words, then alphabetical order.
+  squared bucket sizes excluding all-green outcomes. Prefer short-list words,
+  then alphabetical order within each list.
   --web-openings  Update openings.json for the selected dictionary and rules.
                   Effort and suggestions both default to 32 in this mode.
   --progress  Show search progress on stderr (only with --web-openings).

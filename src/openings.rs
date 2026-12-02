@@ -8,8 +8,7 @@ use std::io::{self, Write};
 use std::num::NonZeroUsize;
 use std::path::Path;
 
-// Read the existing object before the expensive search, and reject malformed
-// containers rather than replacing unrelated data.
+// Reject malformed containers rather than replacing unrelated data.
 fn read_file(path: &Path) -> Result<Value, String> {
     let data = match fs::read(path) {
         Ok(data) => data,
@@ -44,22 +43,6 @@ pub fn update(
     suggestions: NonZeroUsize,
     progress: bool,
 ) -> Result<(), String> {
-    let mut file = read_file(path)?;
-    let modes = file
-        .as_object_mut()
-        .unwrap()
-        .entry("modes")
-        .or_insert_with(|| json!({}));
-    let pools = modes.as_object_mut().unwrap();
-    let selected = pools.entry(pool.name()).or_insert_with(|| json!({}));
-    if !selected.is_object() {
-        return Err(format!(
-            "{}: expected {} to be an object",
-            path.display(),
-            pool.name()
-        ));
-    }
-
     let all: Vec<_> = (0..d.words().len()).collect();
     let (guesses, answers, _) = super::select_pool(d, pool, &all, &all);
     let mut stderr = io::stderr().lock();
@@ -88,6 +71,22 @@ pub fn update(
     let rows: Vec<_> = rows.into_iter().map(|row| {
         json!({"word": std::str::from_utf8(&d.words()[row.guess]).unwrap(), "counts": row.counts})
     }).collect();
+    let mut file = read_file(path)?;
+    let modes = file
+        .as_object_mut()
+        .unwrap()
+        .entry("modes")
+        .or_insert_with(|| json!({}));
+    let pools = modes.as_object_mut().unwrap();
+    let selected = pools.entry(pool.name()).or_insert_with(|| json!({}));
+    if !selected.is_object() {
+        return Err(format!(
+            "{}: expected {} to be an object",
+            path.display(),
+            pool.name()
+        ));
+    }
+
     selected
         .as_object_mut()
         .unwrap()
