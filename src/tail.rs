@@ -12,7 +12,7 @@ pub struct Choice {
     pub counts: Vec<usize>,
 }
 
-type Board = (Option<Vec<usize>>, Vec<usize>);
+type Board = (Option<Vec<usize>>, Vec<usize>, usize);
 const DEFAULT_SUGGESTIONS: NonZeroUsize = NonZeroUsize::new(10).unwrap();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -22,10 +22,91 @@ pub enum Mode {
     Strict,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Metric {
+    #[default]
+    MinLong,
+    MaxShort,
+    MinMean,
+    ShortWins,
+}
+
+#[derive(Clone, Copy)]
+enum SearchLevel {
+    Root,
+    Continuation,
+}
+
+impl Metric {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::MinLong => "minlong",
+            Self::MaxShort => "maxshort",
+            Self::MinMean => "minmean",
+            Self::ShortWins => "shortwins",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        [
+            Self::MinLong,
+            Self::MaxShort,
+            Self::MinMean,
+            Self::ShortWins,
+        ]
+        .into_iter()
+        .find(|metric| metric.name() == name)
+    }
+
+    fn compare(
+        self,
+        left: &[usize],
+        right: &[usize],
+        turns: usize,
+        level: SearchLevel,
+    ) -> Ordering {
+        match self {
+            Self::MinLong => compare(left, right),
+            Self::MinMean => {
+                // Both forecasts cover the same targets, so compare their weighted sums.
+                let total = |counts: &[usize]| -> u64 {
+                    counts
+                        .iter()
+                        .zip(1u64..)
+                        .map(|(&n, turn)| n as u64 * turn)
+                        .sum()
+                };
+                total(left).cmp(&total(right))
+            }
+            Self::MaxShort | Self::ShortWins => {
+                let late = 6usize.saturating_sub(turns);
+                if self == Self::ShortWins && left.len().max(right.len()) > late {
+                    return compare(
+                        left.get(late..).unwrap_or(&[]),
+                        right.get(late..).unwrap_or(&[]),
+                    );
+                }
+                // At the root, skipping immediate solves lets probes compete with
+                // answer guesses. MaxShort counts them when choosing continuations.
+                let first = match (self, level) {
+                    (Self::MaxShort, SearchLevel::Continuation) => 0,
+                    _ => 1,
+                };
+                (first..left.len().max(right.len()))
+                    .map(|i| right.get(i).unwrap_or(&0).cmp(left.get(i).unwrap_or(&0)))
+                    .find(|order| !order.is_eq())
+                    .unwrap_or(Ordering::Equal)
+            }
+        }
+    }
+}
+
 pub struct TailSearch<'a> {
     dictionary: &'a Dictionary,
     mode: Mode,
     shortlist: NonZeroUsize,
+    metric: Metric,
+    turns: usize,
     memo: HashMap<Board, Choice>,
     legal_scratch: Vec<usize>,
 }
@@ -36,9 +117,18 @@ impl<'a> TailSearch<'a> {
             dictionary,
             mode,
             shortlist,
+            metric: Metric::MinLong,
+            turns: 0,
             memo: HashMap::new(),
             legal_scratch: Vec::new(),
         }
+    }
+
+    pub fn with_scoring(mut self, metric: Metric, turns: usize) -> Self {
+        self.metric = metric;
+        self.turns = turns;
+        self.memo.clear();
+        self
     }
 
     fn legal_after(&mut self, legal: &Legal, guess: usize, pattern: u8) -> Legal {
@@ -280,7 +370,10 @@ impl Job {
                     self.current = Some((guess, share));
                 } else {
                     self.rows.sort_by(|a, b| {
-                        compare(&a.counts, &b.counts).then_with(|| a.guess.cmp(&b.guess))
+                        search
+                            .metric
+                            .compare(&a.counts, &b.counts, search.turns, SearchLevel::Root)
+                            .then_with(|| a.guess.cmp(&b.guess))
                     });
                     return None;
                 }
@@ -399,7 +492,18 @@ impl Walk {
         // reconstruct its legal pool from the key when it equals the answers.
         let store_legal = search.mode != Mode::Normal
             && (search.mode != Mode::Strict || legal.as_ref() != answers.as_slice());
-        let key = (store_legal.then(|| legal.to_vec()), answers);
+        // Only ShortWins depends on the number of turns already played.
+        let turns = if search.metric == Metric::ShortWins {
+            search.turns
+                + self
+                    .stack
+                    .iter()
+                    .filter(|frame| matches!(frame, Frame::Add(_)))
+                    .count()
+        } else {
+            0
+        };
+        let key = (store_legal.then(|| legal.to_vec()), answers, turns);
         if let Some(choice) = search.memo.get(&key) {
             self.result = Some(choice.counts.clone());
             return;
@@ -450,12 +554,14 @@ impl Walk {
                 let Some(Frame::Consider(guess, share)) = self.stack.pop() else {
                     unreachable!()
                 };
-                let Some(Frame::Guesses { best, .. }) = self.stack.last_mut() else {
+                let Some(Frame::Guesses { best, key, .. }) = self.stack.last_mut() else {
                     unreachable!()
                 };
                 if let Some(counts) = self.result.take()
                     && best.as_ref().is_none_or(|old| {
-                        compare(&counts, &old.counts)
+                        search
+                            .metric
+                            .compare(&counts, &old.counts, key.2, SearchLevel::Continuation)
                             .then_with(|| guess.cmp(&old.guess))
                             .is_lt()
                     })
@@ -473,9 +579,10 @@ impl Walk {
                 n,
                 share,
             } => {
-                if best
-                    .as_ref()
-                    .is_some_and(|old| compare(counts, &old.counts).is_gt())
+                if search.metric == Metric::MinLong
+                    && best
+                        .as_ref()
+                        .is_some_and(|old| compare(counts, &old.counts).is_gt())
                 {
                     self.stack.pop();
                     self.result = None;
@@ -492,6 +599,7 @@ impl Walk {
                 } else if search.mode != Mode::Normal && four_greens(pattern) {
                     add(counts, &vec![1; group.len()]);
                 } else if let [first, second] = group.as_slice()
+                    && matches!(search.metric, Metric::MinLong | Metric::MinMean)
                     && first != second
                     && child.is_none_or(|s| !s.watched())
                     && legal.binary_search(first).is_ok()
@@ -529,18 +637,19 @@ impl Walk {
                 let guess = candidate.guess;
                 let answers = &key.1;
                 if candidate.patterns == 1
-                    || best.as_ref().is_some_and(|old| {
-                        let hit = usize::from(answers.binary_search(&guess).is_ok());
-                        let bound = [
-                            hit,
-                            candidate.patterns - hit,
-                            answers.len() - candidate.patterns,
-                        ];
-                        let len = if bound[2] == 0 { 2 } else { 3 };
-                        !compare(&bound[..len], &old.counts)
-                            .then_with(|| guess.cmp(&old.guess))
-                            .is_lt()
-                    })
+                    || search.metric == Metric::MinLong
+                        && best.as_ref().is_some_and(|old| {
+                            let hit = usize::from(answers.binary_search(&guess).is_ok());
+                            let bound = [
+                                hit,
+                                candidate.patterns - hit,
+                                answers.len() - candidate.patterns,
+                            ];
+                            let len = if bound[2] == 0 { 2 } else { 3 };
+                            !compare(&bound[..len], &old.counts)
+                                .then_with(|| guess.cmp(&old.guess))
+                                .is_lt()
+                        })
                 {
                     self.finish(child);
                     return true;
@@ -581,6 +690,59 @@ pub(super) fn add(counts: &mut Vec<usize>, continuation: &[usize]) {
 mod tests {
     use super::*;
     use crate::words;
+
+    #[test]
+    fn scoring_metrics_distinguish_probes_means_and_the_turn_limit() {
+        let probe = [0, 2];
+        let answer = [1, 1];
+        assert!(
+            Metric::MaxShort
+                .compare(&probe, &answer, 0, SearchLevel::Root)
+                .is_lt()
+        );
+        assert!(
+            Metric::MinMean
+                .compare(&probe, &answer, 0, SearchLevel::Root)
+                .is_gt()
+        );
+
+        let late = [0, 2, 0, 0, 0, 0, 1];
+        let early = [0, 1, 2];
+        assert!(
+            Metric::MaxShort
+                .compare(&late, &early, 0, SearchLevel::Root)
+                .is_lt()
+        );
+        assert!(
+            Metric::ShortWins
+                .compare(&late, &early, 0, SearchLevel::Root)
+                .is_gt()
+        );
+        assert!(
+            Metric::ShortWins
+                .compare(&probe, &answer, 4, SearchLevel::Root)
+                .is_lt()
+        );
+        assert!(
+            Metric::ShortWins
+                .compare(&probe, &answer, 5, SearchLevel::Root)
+                .is_gt()
+        );
+    }
+
+    #[test]
+    fn maxshort_counts_immediate_wins_in_continuations() {
+        let dictionary = Dictionary::new(words("bacon\nbatch\ncatch\nsissy"));
+        dictionary.prepare();
+        let effort = NonZeroUsize::new(4).unwrap();
+        let mut search =
+            TailSearch::new(&dictionary, Mode::Normal, effort).with_scoring(Metric::MaxShort, 2);
+
+        // Sissy leaves both answers. Bacon separates them, but guessing
+        // either answer can solve the game one turn sooner.
+        let choice = search.start(&[0, 1, 2, 3], &[1, 2], 3);
+        assert_eq!(choice.counts, [0, 1, 1]);
+    }
 
     #[test]
     fn longest_games_dominate_the_histogram_order() {

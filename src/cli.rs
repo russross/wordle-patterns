@@ -1,9 +1,12 @@
 use std::num::NonZeroUsize;
-use wordle_patterns::{Pool, tail::Mode};
+use wordle_patterns::{
+    Pool,
+    tail::{Metric, Mode},
+};
 
 pub const HELP: &str = "\
-Usage: wordle-patterns [--short | --mixed | --long] [--normal | --hard | --strict] [--suggestions N] [--effort N] [--start WORD]
-       wordle-patterns --web-openings [--short | --mixed | --long] [--normal | --hard | --strict] [--suggestions N] [--effort N] [--progress]
+Usage: wordle-patterns [--short | --mixed | --long] [--normal | --hard | --strict] [--minlong | --maxshort | --minmean | --shortwins] [--suggestions N] [--effort N] [--start WORD]
+       wordle-patterns --web-openings [--short | --mixed | --long] [--normal | --hard | --strict] [--minlong | --maxshort | --minmean | --shortwins] [--suggestions N] [--effort N] [--progress]
 
 Dictionary choices:
   mixed     Long-list guesses scored against short-list answers (default).
@@ -16,12 +19,15 @@ Dictionary choices:
 Scoring:
   --suggestions N  Score up to N guesses for the current board (default 10).
   --effort N  Try up to N heuristic-ranked continuations per board (default 12).
-            Minimize counts of the longest games first.
+  --minlong     Minimize long games (default).
+  --maxshort    Maximize short games.
+  --minmean     Minimize average game length.
+  --shortwins   Minimize games lasting seven or more turns, then maximize short games.
             Use --effort 1 to follow the top heuristic guess at each step.
   Rank by most feedback buckets, then smallest sum of
   squared bucket sizes excluding all-green outcomes. Prefer short-list words,
   then alphabetical order within each list.
-  --web-openings  Update openings.json for the selected dictionary and rules.
+  --web-openings  Update openings.json for the selected dictionary, rules and metric.
                   Effort and suggestions both default to 32 in this mode.
   --progress  Show search progress on stderr (only with --web-openings).
   --start WORD  Show the opening histogram for WORD without recording a guess.
@@ -33,7 +39,7 @@ Play:
   and after each subsequent valid row.
   History shows the short and long counts after each guess.
   Commands: $short, $mixed, $long, $normal, $hard, $strict,
-  $suggestions N, $effort N, $undo, $reset.
+  $minlong, $maxshort, $minmean, $shortwins, $suggestions N, $effort N, $undo, $reset.
   Use $start WORD on an empty board. Recording feedback or using $reset clears it.
 Press Ctrl-D to exit. Use -h or --help to show this help.
 
@@ -44,6 +50,7 @@ Examples:
 pub struct Options {
     pub pool: Pool,
     pub mode: Mode,
+    pub metric: Metric,
     pub suggestions: NonZeroUsize,
     pub effort: NonZeroUsize,
     pub start: Option<String>,
@@ -54,6 +61,7 @@ pub struct Options {
 pub fn options(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
     let mut pool = None;
     let mut mode = Mode::Hard;
+    let mut metric = Metric::default();
     let mut suggestions = None;
     let mut effort = None;
     let mut start = None;
@@ -62,6 +70,10 @@ pub fn options(mut args: impl Iterator<Item = String>) -> Result<Option<Options>
     while let Some(arg) = args.next() {
         if matches!(arg.as_str(), "-h" | "--help") {
             return Ok(None);
+        }
+        if let Some(selected) = arg.strip_prefix("--").and_then(Metric::from_name) {
+            metric = selected;
+            continue;
         }
         match arg.as_str() {
             "--normal" | "--no-hard" => mode = Mode::Normal,
@@ -143,6 +155,7 @@ pub fn options(mut args: impl Iterator<Item = String>) -> Result<Option<Options>
     Ok(Some(Options {
         pool: pool.unwrap_or(Pool::Mixed),
         mode,
+        metric,
         suggestions: suggestions
             .unwrap_or(NonZeroUsize::new(if web_openings { 32 } else { 10 }).unwrap()),
         effort: effort.unwrap_or(NonZeroUsize::new(if web_openings { 32 } else { 12 }).unwrap()),

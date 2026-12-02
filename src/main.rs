@@ -47,7 +47,8 @@ fn show_suggestions(
         println!("Shortlist exhausted. Scoring long-list survivors.");
     }
 
-    let mut search = tail::TailSearch::new(d, options.mode, options.effort);
+    let mut search = tail::TailSearch::new(d, options.mode, options.effort)
+        .with_scoring(options.metric, turns_played);
     let rows = match start {
         Some(guess) if turns_played == 0 => vec![search.start(guesses, targets, guess)],
         _ => search.suggestions_with_progress(guesses, targets, options.suggestions, |_| {}),
@@ -106,7 +107,7 @@ fn run() -> Result<(), String> {
             &d,
             Path::new("openings.json"),
             options.pool,
-            options.mode,
+            (options.mode, options.metric),
             options.effort,
             options.suggestions,
             options.progress,
@@ -130,9 +131,10 @@ fn run() -> Result<(), String> {
         options.pool.name(),
         mode_name(options.mode)
     );
+    println!("Scoring: {}.", options.metric.name());
     println!("Enter feedback (GREEN, .yellow, gray), or press Return to enable suggestions.");
     println!(
-        "Commands: $short, $mixed, $long, $normal, $hard, $strict, $suggestions N, $effort N, $start WORD, $undo, $reset."
+        "Commands: $short, $mixed, $long, $normal, $hard, $strict, $minlong, $maxshort, $minmean, $shortwins, $suggestions N, $effort N, $start WORD, $undo, $reset."
     );
     if start.is_some() {
         show_suggestions(&d, &options, &all, &all, 0, start);
@@ -181,6 +183,10 @@ fn run() -> Result<(), String> {
                     options.pool.name(),
                     mode_name(options.mode)
                 );
+            }
+            "$minlong" | "$maxshort" | "$minmean" | "$shortwins" => {
+                options.metric = tail::Metric::from_name(&input[1..]).unwrap();
+                println!("Scoring: {}.", options.metric.name());
             }
             _ if matches!(
                 input.split_whitespace().next(),
@@ -236,7 +242,7 @@ fn run() -> Result<(), String> {
             }
             _ if input.starts_with('$') => {
                 println!(
-                    "Unknown command. Use $short, $mixed, $long, $normal, $hard, $strict, $suggestions N, $effort N, $start WORD, $undo, or $reset."
+                    "Unknown command. Use $short, $mixed, $long, $normal, $hard, $strict, $minlong, $maxshort, $minmean, $shortwins, $suggestions N, $effort N, $start WORD, $undo, or $reset."
                 );
                 continue;
             }

@@ -13,7 +13,7 @@ let tableSnapshot;
 const meter = $('progress');
 const hint = $('hint');
 const settings = $('solver-settings');
-const {pool, mode, thinkingTime, suggestions} = settings.elements;
+const {pool, mode, metric, thinkingTime, suggestions} = settings.elements;
 let interrupted = false;
 const statusArea = $('search-status');
 let openings;
@@ -441,7 +441,7 @@ function compareWords(a, b) {
 }
 
 function compareScoredRows(a, b) {
-    return compareHistograms(a.counts, b.counts) || compareWords(a.word, b.word);
+    return compareHistograms(a.counts, b.counts, report.input.metric, history.length) || compareWords(a.word, b.word);
 }
 
 function compareRows(a, b) {
@@ -479,7 +479,9 @@ function refresh() {
     const clues = history.map(({word, pattern}) => ({word, pattern}));
     const input = {clues,...readSettings()};
     report = {list, input, rows:new Map(), fallback:false, done:false};
-    const opening = !history.length && openings?.[input.pool]?.[input.mode];
+    const opening = !history.length && openings?.find(entry =>
+        entry?.dictionary === input.pool && entry.mode === input.mode && entry.metric === input.metric
+    )?.suggestions;
     if (isOpeningList(opening, input.suggestions)) {
         report.cachedOpening = true;
         for (const row of opening.slice(0, input.suggestions)) report.rows.set(row.word, row);
@@ -557,11 +559,12 @@ document.addEventListener('keydown', event => {
     }
 });
 function readSettings() {
-    return {pool:pool.value, mode:mode.value, suggestions:suggestions.valueAsNumber,
+    return {pool:pool.value, mode:mode.value, metric:metric.value, suggestions:suggestions.valueAsNumber,
             thinkingTime:thinkingTime.valueAsNumber};
 }
 
 thinkingTime.value = thinkingTime.defaultValue;
+metric.value = 'minlong';
 // Restore each valid setting independently using the existing storage format.
 try {
     const saved = JSON.parse(localStorage.getItem('settings') ?? 'null');
@@ -595,5 +598,5 @@ const [solver, cache] = await Promise.all([loadSolver(),
     fetch('openings.json', {signal:AbortSignal.timeout(5000)})
         .then(r => r.ok ? r.json() : null).catch(() => null)]);
 ({words, isShort, feedback, filterAnswers} = solver);
-openings = cache?.modes;
+openings = Array.isArray(cache) ? cache : null;
 updateBoard();

@@ -1,6 +1,6 @@
 use super::{
     Dictionary, Pool,
-    tail::{Mode, TailSearch},
+    tail::{Metric, Mode, TailSearch},
 };
 use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
@@ -12,14 +12,14 @@ use std::path::Path;
 fn read_file(path: &Path) -> Result<Value, String> {
     let data = match fs::read(path) {
         Ok(data) => data,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(json!({"modes": {}})),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(json!([])),
         Err(error) => return Err(format!("{}: {error}", path.display())),
     };
     let value: Value = serde_json::from_slice(&data)
         .map_err(|error| format!("{}: invalid JSON: {error}", path.display()))?;
-    if !value.is_object() || value.get("modes").is_some_and(|modes| !modes.is_object()) {
+    if !value.is_array() {
         return Err(format!(
-            "{}: expected an object with a modes object",
+            "{}: expected an array of opening suggestion sets",
             path.display()
         ));
     }
@@ -38,16 +38,17 @@ pub fn update(
     d: &Dictionary,
     path: &Path,
     pool: Pool,
-    mode: Mode,
+    (mode, metric): (Mode, Metric),
     effort: NonZeroUsize,
     suggestions: NonZeroUsize,
     progress: bool,
 ) -> Result<(), String> {
+    read_file(path)?;
     let all: Vec<_> = (0..d.words().len()).collect();
     let (guesses, answers, _) = super::select_pool(d, pool, &all, &all);
     let mut stderr = io::stderr().lock();
     let mut progress_error = None;
-    let rows = TailSearch::new(d, mode, effort).opening_suggestions(
+    let rows = TailSearch::new(d, mode, effort).with_scoring(metric, 0).opening_suggestions(
         guesses,
         answers,
         suggestions,
@@ -71,26 +72,35 @@ pub fn update(
     let rows: Vec<_> = rows.into_iter().map(|row| {
         json!({"word": std::str::from_utf8(&d.words()[row.guess]).unwrap(), "counts": row.counts})
     }).collect();
+    // A separate, persistent lock file remains stable when the cache is renamed.
+    // Re-read under the lock so concurrent computations merge their results.
+    let mut lock_path = path.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    let lock_path = Path::new(&lock_path);
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+        .map_err(|error| format!("{}: {error}", lock_path.display()))?;
+    lock.lock()
+        .map_err(|error| format!("{}: {error}", lock_path.display()))?;
     let mut file = read_file(path)?;
-    let modes = file
-        .as_object_mut()
-        .unwrap()
-        .entry("modes")
-        .or_insert_with(|| json!({}));
-    let pools = modes.as_object_mut().unwrap();
-    let selected = pools.entry(pool.name()).or_insert_with(|| json!({}));
-    if !selected.is_object() {
-        return Err(format!(
-            "{}: expected {} to be an object",
-            path.display(),
-            pool.name()
-        ));
-    }
 
-    selected
-        .as_object_mut()
-        .unwrap()
-        .insert(mode_name(mode).into(), Value::Array(rows));
+    // Replace only the matching dictionary, mode and metric.
+    let sets = file.as_array_mut().unwrap();
+    let dictionary = pool.name();
+    let mode = mode_name(mode);
+    let metric = metric.name();
+    if let Some(entry) = sets.iter_mut().find(|entry| {
+        entry["dictionary"] == dictionary && entry["mode"] == mode && entry["metric"] == metric
+    }) {
+        entry["suggestions"] = Value::Array(rows);
+    } else {
+        sets.push(json!({
+            "dictionary": dictionary, "mode": mode, "metric": metric, "suggestions": rows
+        }));
+    }
     write_file(path, &file).map_err(|error| format!("{}: {error}", path.display()))
 }
 
@@ -181,6 +191,56 @@ mod tests {
     use crate::words;
 
     #[test]
+    fn concurrent_updates_preserve_each_set() {
+        let dir =
+            std::env::temp_dir().join(format!("wordle-openings-concurrent-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("openings.json");
+        let d = Dictionary::new(words("batch\ncatch\nhatch\nmatch\npatch"));
+        d.prepare();
+        let pairs = [
+            (Mode::Normal, Metric::MinLong),
+            (Mode::Hard, Metric::MinLong),
+            (Mode::Strict, Metric::MinLong),
+            (Mode::Normal, Metric::MaxShort),
+            (Mode::Hard, Metric::MaxShort),
+            (Mode::Strict, Metric::MaxShort),
+        ];
+        let barrier = std::sync::Barrier::new(pairs.len());
+        std::thread::scope(|scope| {
+            for pair in pairs {
+                let path = &path;
+                let d = &d;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    update(
+                        d,
+                        path,
+                        Pool::Short,
+                        pair,
+                        NonZeroUsize::MIN,
+                        NonZeroUsize::MIN,
+                        false,
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        let file = read_file(&path).unwrap();
+        let sets = file.as_array().unwrap();
+        assert_eq!(sets.len(), pairs.len());
+        for (mode, metric) in pairs {
+            assert!(
+                sets.iter()
+                    .any(|entry| entry["mode"] == mode_name(mode)
+                        && entry["metric"] == metric.name())
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn update_creates_and_preserves_other_lists() {
         let dir = std::env::temp_dir().join(format!("wordle-openings-test-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
@@ -192,7 +252,7 @@ mod tests {
             &d,
             &path,
             Pool::Short,
-            Mode::Hard,
+            (Mode::Hard, Metric::MinLong),
             NonZeroUsize::MIN,
             count,
             false,
@@ -210,34 +270,33 @@ mod tests {
                 .all(|line| line.contains("\"counts\"") && line.contains(']'))
         );
         let original = read_file(&path).unwrap();
-        assert_eq!(
-            original["modes"]["short"]["hard"].as_array().unwrap().len(),
-            2
-        );
+        assert_eq!(original[0]["suggestions"].as_array().unwrap().len(), 2);
         update(
             &d,
             &path,
             Pool::Short,
-            Mode::Normal,
+            (Mode::Hard, Metric::MaxShort),
             NonZeroUsize::MIN,
             NonZeroUsize::MIN,
             false,
         )
         .unwrap();
         let changed = read_file(&path).unwrap();
-        assert_eq!(
-            original["modes"]["short"]["hard"],
-            changed["modes"]["short"]["hard"]
-        );
-        assert_eq!(
-            changed["modes"]["short"]["normal"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(original[0]["suggestions"], changed[0]["suggestions"]);
+        assert_eq!(changed[1]["suggestions"].as_array().unwrap().len(), 1);
         fs::write(&path, b"invalid").unwrap();
-        assert!(update(&d, &path, Pool::Short, Mode::Hard, count, count, false).is_err());
+        assert!(
+            update(
+                &d,
+                &path,
+                Pool::Short,
+                (Mode::Hard, Metric::MinLong),
+                count,
+                count,
+                false
+            )
+            .is_err()
+        );
         assert_eq!(fs::read(&path).unwrap(), b"invalid");
         fs::remove_dir_all(dir).unwrap();
     }

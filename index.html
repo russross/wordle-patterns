@@ -51,7 +51,7 @@ import('./app.js').catch(error => {
 <p>The <strong>Short</strong> and <strong>Long</strong> counts beside each guess show how many words in each list still fit every clue through that row. Tap ↩️ to remove the last guess, or the reset icon to clear the board.</p>
 
 <h2>Read the suggestions</h2>
-<p><strong>Suggestions</strong> sets how many guesses to score for the current board. The default is 10. Guesses rank first by most distinct feedback patterns, then by smallest sum of squared group sizes excluding all-green outcomes. Short-list words come first among ties, with alphabetical order within each list. The initial table shows words and pattern counts. <strong>Effort</strong> sets how many continuations to consider at each later step. The default is 12. As histograms finish, scored guesses move to the top, ranked by fewest long games first.</p>
+<p><strong>Suggestions</strong> sets how many guesses to score for the current board. The default is 10. Guesses rank first by most distinct feedback patterns, then by smallest sum of squared group sizes excluding all-green outcomes. Short-list words come first among ties, with alphabetical order within each list. The initial table shows words and pattern counts. <strong>Effort</strong> sets how many continuations to consider at each later step. The default is 12. As histograms finish, scored guesses move to the top and rank by the scoring setting.</p>
 <p>An <strong>*</strong> marks a short-list word. Each graph scales to its most frequent game length. Green through blue marks turns one through six, and warm colors mark later solves. Tap a graph after the search finishes or stops to see exact counts. Tap a word to use it as the next guess.</p>
 <p>A complete dictionary word in the current row is highlighted in the suggestions. If it is missing, it appears at the bottom with its pattern count and is scored after the current search finishes or stops. Once scored, it moves to its rank.</p>
 </div>
@@ -81,6 +81,13 @@ import('./app.js').catch(error => {
 <legend>Thinking time</legend>
 <label for="thinking-time">Approximate number of seconds to spend on each suggestion</label>
 <div class="slider-control"><span aria-hidden="true">1</span><input id="thinking-time" name="thinkingTime" type="range" min="1" max="16" step="1" value="2" autocomplete="off"><span aria-hidden="true">16</span><output id="thinking-time-value" for="thinking-time">2</output></div>
+</fieldset>
+<fieldset>
+<legend>Scoring</legend>
+<label class="option"><input type="radio" name="metric" value="minlong" autocomplete="off" checked><span><strong>Minimize long games</strong></span></label>
+<label class="option"><input type="radio" name="metric" value="maxshort" autocomplete="off"><span><strong>Maximize short games</strong></span></label>
+<label class="option"><input type="radio" name="metric" value="minmean" autocomplete="off"><span><strong>Minimize average game</strong></span></label>
+<label class="option"><input type="radio" name="metric" value="shortwins" autocomplete="off"><span><strong>Maximize wins, then short games</strong></span></label>
 </fieldset>
 </form>
 </div>

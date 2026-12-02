@@ -2,7 +2,7 @@
 // storage stays fixed so JavaScript can copy its five-byte entries directly.
 use crate::{
     Dictionary, Hints, LETTER_BITS, LetterScreen, Pool, Word, feedback, select_pool,
-    tail::{Choice, Job, Mode, TailSearch},
+    tail::{Choice, Job, Metric, Mode, TailSearch},
     timing::{RootTiming, effort_for, opening_effort_for},
 };
 use std::{cell::RefCell, num::NonZeroUsize, sync::LazyLock};
@@ -87,6 +87,7 @@ extern "C" fn suggest(
     short_guesses: bool,
     long_answers: bool,
     mode: u32,
+    metric: u32,
     seconds: usize,
     suggestions: usize,
     proposed: usize,
@@ -98,11 +99,18 @@ extern "C" fn suggest(
         2 => Mode::Strict,
         _ => unreachable!("invalid solver mode"),
     };
+    let metric = match metric {
+        0 => Metric::MinLong,
+        1 => Metric::MaxShort,
+        2 => Metric::MinMean,
+        3 => Metric::ShortWins,
+        _ => unreachable!("invalid scoring metric"),
+    };
     let d = &*DICTIONARY;
     let mut answers: Vec<_> = (0..d.words.len()).collect();
     let mut legal = answers.clone();
-    let opening = CLUES.with_borrow_mut(|rows| {
-        let opening = rows.is_empty();
+    let turns = CLUES.with_borrow_mut(|rows| {
+        let turns = rows.len();
         for (id, pattern) in rows.drain(..) {
             let guess = d.words[id];
             let screen = LetterScreen::new(guess, pattern);
@@ -115,7 +123,7 @@ extern "C" fn suggest(
                 }
             }
         }
-        opening
+        turns
     });
     if mode == Mode::Strict {
         legal.clone_from(&answers);
@@ -135,7 +143,7 @@ extern "C" fn suggest(
     let (job, effort) = if proposed < d.words.len() {
         let root = RootTiming::for_guess(d, proposed, answers);
         let effort = NonZeroUsize::new(effort).unwrap_or_else(|| {
-            if opening {
+            if turns == 0 {
                 opening_effort_for(pool, mode, answers.len(), root, seconds)
             } else {
                 effort_for(mode, legal.len(), answers.len(), &[root], seconds)
@@ -160,7 +168,7 @@ extern "C" fn suggest(
         let effort = effort_for(mode, legal.len(), answers.len(), &roots, seconds);
         (job, effort)
     };
-    let search = TailSearch::new(d, mode, effort);
+    let search = TailSearch::new(d, mode, effort).with_scoring(metric, turns);
     emit_candidates(&job);
     ACTIVE.with_borrow_mut(|active| *active = Some((search, job, fallback)));
     // Pack the fallback flag into the low bit of the returned effort.
