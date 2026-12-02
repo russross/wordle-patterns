@@ -24,10 +24,10 @@ pub enum Mode {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Metric {
-    #[default]
     MinLong,
     MaxShort,
     MinMean,
+    #[default]
     ShortWins,
 }
 
@@ -80,22 +80,32 @@ impl Metric {
             }
             Self::MaxShort | Self::ShortWins => {
                 let late = 6usize.saturating_sub(turns);
-                if self == Self::ShortWins && left.len().max(right.len()) > late {
-                    return compare(
-                        left.get(late..).unwrap_or(&[]),
-                        right.get(late..).unwrap_or(&[]),
-                    );
+                if self == Self::ShortWins {
+                    // Count every game beyond turn six equally before comparing shorter games.
+                    let losses = |counts: &[usize]| counts.iter().skip(late).sum::<usize>();
+                    let order = losses(left).cmp(&losses(right));
+                    if !order.is_eq() {
+                        return order;
+                    }
                 }
-                // At the root, skipping immediate solves lets probes compete with
-                // answer guesses. MaxShort counts them when choosing continuations.
-                let first = match (self, level) {
-                    (Self::MaxShort, SearchLevel::Continuation) => 0,
-                    _ => 1,
-                };
-                (first..left.len().max(right.len()))
-                    .map(|i| right.get(i).unwrap_or(&0).cmp(left.get(i).unwrap_or(&0)))
-                    .find(|order| !order.is_eq())
-                    .unwrap_or(Ordering::Equal)
+                let bin_order = |i| right.get(i).unwrap_or(&0).cmp(left.get(i).unwrap_or(&0));
+                let immediate = bin_order(0);
+                if matches!((self, level), (Self::MaxShort, SearchLevel::Continuation)) {
+                    return (0..left.len().max(right.len()))
+                        .map(bin_order)
+                        .find(|order| !order.is_eq())
+                        .unwrap_or(Ordering::Equal);
+                }
+
+                // Once the two-turn totals tie, each later bin determines
+                // the difference in cumulative wins at that turn.
+                let within_two = |counts: &[usize]| counts.iter().take(2).sum::<usize>();
+                within_two(right).cmp(&within_two(left)).then_with(|| {
+                    (2..left.len().max(right.len()))
+                        .map(bin_order)
+                        .find(|order| !order.is_eq())
+                        .unwrap_or(immediate)
+                })
             }
         }
     }
@@ -693,8 +703,8 @@ mod tests {
 
     #[test]
     fn scoring_metrics_distinguish_probes_means_and_the_turn_limit() {
-        let probe = [0, 2];
-        let answer = [1, 1];
+        let probe = [0, 3];
+        let answer = [1, 1, 1];
         assert!(
             Metric::MaxShort
                 .compare(&probe, &answer, 0, SearchLevel::Root)
@@ -702,9 +712,17 @@ mod tests {
         );
         assert!(
             Metric::MinMean
-                .compare(&probe, &answer, 0, SearchLevel::Root)
+                .compare(&probe, &[1, 2], 0, SearchLevel::Root)
                 .is_gt()
         );
+
+        for metric in [Metric::MaxShort, Metric::ShortWins] {
+            assert!(
+                metric
+                    .compare(&probe, &[1, 2], 0, SearchLevel::Root)
+                    .is_gt()
+            );
+        }
 
         let late = [0, 2, 0, 0, 0, 0, 1];
         let early = [0, 1, 2];
@@ -720,14 +738,50 @@ mod tests {
         );
         assert!(
             Metric::ShortWins
-                .compare(&probe, &answer, 4, SearchLevel::Root)
+                .compare(&probe, &answer, 3, SearchLevel::Root)
                 .is_lt()
         );
         assert!(
             Metric::ShortWins
-                .compare(&probe, &answer, 5, SearchLevel::Root)
+                .compare(&probe, &[1, 2], 5, SearchLevel::Root)
                 .is_gt()
         );
+    }
+
+    #[test]
+    fn short_wins_counts_all_losses_before_favoring_short_games() {
+        // After three guesses, the third bin is turn six and the fourth is turn seven.
+        let one_loss = [0, 0, 2, 0, 1];
+        let two_losses = [1, 0, 0, 2];
+        let one_loss_with_immediate_solve = [1, 0, 1, 1];
+
+        for level in [SearchLevel::Root, SearchLevel::Continuation] {
+            assert!(
+                Metric::ShortWins
+                    .compare(&one_loss, &two_losses, 3, level)
+                    .is_lt()
+            );
+            assert!(
+                Metric::ShortWins
+                    .compare(&one_loss_with_immediate_solve, &one_loss, 3, level)
+                    .is_lt()
+            );
+        }
+    }
+
+    #[test]
+    fn short_game_metrics_rank_answers_above_probes_with_two_targets() {
+        let dictionary = Dictionary::new(words("bacon\nbatch\ncatch"));
+        dictionary.prepare();
+        for metric in [Metric::MaxShort, Metric::ShortWins] {
+            let mut search = TailSearch::new(&dictionary, Mode::Normal, NonZeroUsize::MIN)
+                .with_scoring(metric, 1);
+            let rows = search.suggestions(&[0, 1, 2], &[1, 2]);
+            assert_eq!(
+                rows.iter().map(|row| row.guess).collect::<Vec<_>>(),
+                [1, 2, 0]
+            );
+        }
     }
 
     #[test]

@@ -564,7 +564,7 @@ function readSettings() {
 }
 
 thinkingTime.value = thinkingTime.defaultValue;
-metric.value = 'minlong';
+metric.value = 'shortwins';
 // Restore each valid setting independently using the existing storage format.
 try {
     const saved = JSON.parse(localStorage.getItem('settings') ?? 'null');

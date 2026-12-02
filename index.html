@@ -80,14 +80,14 @@ import('./app.js').catch(error => {
 <fieldset>
 <legend>Thinking time</legend>
 <label for="thinking-time">Approximate number of seconds to spend on each suggestion</label>
-<div class="slider-control"><span aria-hidden="true">1</span><input id="thinking-time" name="thinkingTime" type="range" min="1" max="16" step="1" value="2" autocomplete="off"><span aria-hidden="true">16</span><output id="thinking-time-value" for="thinking-time">2</output></div>
+<div class="slider-control"><span aria-hidden="true">1</span><input id="thinking-time" name="thinkingTime" type="range" min="1" max="16" step="1" value="5" autocomplete="off"><span aria-hidden="true">16</span><output id="thinking-time-value" for="thinking-time">5</output></div>
 </fieldset>
 <fieldset>
 <legend>Scoring</legend>
-<label class="option"><input type="radio" name="metric" value="minlong" autocomplete="off" checked><span><strong>Minimize long games</strong></span></label>
+<label class="option"><input type="radio" name="metric" value="shortwins" autocomplete="off" checked><span><strong>Maximize wins, then short games</strong></span></label>
+<label class="option"><input type="radio" name="metric" value="minlong" autocomplete="off"><span><strong>Minimize long games</strong></span></label>
 <label class="option"><input type="radio" name="metric" value="maxshort" autocomplete="off"><span><strong>Maximize short games</strong></span></label>
 <label class="option"><input type="radio" name="metric" value="minmean" autocomplete="off"><span><strong>Minimize average game</strong></span></label>
-<label class="option"><input type="radio" name="metric" value="shortwins" autocomplete="off"><span><strong>Maximize wins, then short games</strong></span></label>
 </fieldset>
 </form>
 </div>

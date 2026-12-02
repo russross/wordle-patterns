@@ -1,7 +1,6 @@
 #!/bin/sh
 
 set -e
-set -x
 
 pids=
 cleanup() {
@@ -27,6 +26,7 @@ wait_batch() {
         set -- $pids
         pid=$1
         shift
+        echo "wait $pid"
         if ! wait "$pid"; then
             failed=1
         fi
@@ -38,6 +38,7 @@ wait_batch() {
 for metric in minlong maxshort minmean shortwins; do
     for dict in short mixed; do
         for mode in strict hard normal; do
+            echo "./target/release/wordle-patterns --web-openings --suggestions 32 --effort 64 --$dict --$mode --$metric &"
             ./target/release/wordle-patterns --web-openings --suggestions 32 --effort 64 "--$dict" "--$mode" "--$metric" &
             pids="$pids $!"
         done
@@ -53,6 +54,7 @@ for metric in minlong maxshort minmean shortwins; do
             hard) effort=24 ;;
             normal) effort=16 ;;
         esac
+        echo "./target/release/wordle-patterns --web-openings --progress --suggestions 32 --effort $effort --long --$mode --$metric &"
         ./target/release/wordle-patterns --web-openings --progress --suggestions 32 --effort "$effort" --long "--$mode" "--$metric" &
         pids=$!
         wait_batch

@@ -19,10 +19,10 @@ Dictionary choices:
 Scoring:
   --suggestions N  Score up to N guesses for the current board (default 10).
   --effort N  Try up to N heuristic-ranked continuations per board (default 12).
-  --minlong     Minimize long games (default).
+  --minlong     Minimize long games.
   --maxshort    Maximize short games.
   --minmean     Minimize average game length.
-  --shortwins   Minimize games lasting seven or more turns, then maximize short games.
+  --shortwins   Minimize games lasting seven or more turns, then maximize short games (default).
             Use --effort 1 to follow the top heuristic guess at each step.
   Rank by most feedback buckets, then smallest sum of
   squared bucket sizes excluding all-green outcomes. Prefer short-list words,
@@ -177,6 +177,7 @@ mod tests {
     fn defaults_for_interactive_cli() {
         let options = parse(&[]).unwrap();
         assert!(options.pool == Pool::Mixed && options.mode == Mode::Hard);
+        assert_eq!(options.metric, Metric::ShortWins);
         assert_eq!(options.suggestions.get(), 10);
         assert_eq!(options.effort.get(), 12);
     }
